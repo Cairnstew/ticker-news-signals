@@ -14,6 +14,7 @@ from ticker_news_signals.config import Config
 from ticker_news_signals.errors import RateLimitExceeded
 from ticker_news_signals.http import (
     MAX_RETRY_AFTER,
+    MIN_429_DELAY,
     HttpClient,
     RateLimiter,
     RetryPolicy,
@@ -123,6 +124,44 @@ class TestThrottle:
         elapsed = time.monotonic() - started
         assert result == {"ok": True}
         assert elapsed >= 0.3  # the advertised delay (capped at retry_max_after) was honoured
+        client.close()
+
+    @pytest.mark.respx()
+    def test_unadvertised_429_waits_a_floor_before_retry(self, respx_mock, monkeypatch) -> None:
+        """A bare 429 must not retry on the sub-second jittered backoff."""
+        route = respx_mock.get(URL).mock(
+            side_effect=[httpx.Response(429), httpx.Response(200, json={"ok": True})]
+        )
+        sleeps: list[float] = []
+        monkeypatch.setattr("ticker_news_signals.http.time.sleep", sleeps.append)
+        client = _client()
+        assert client.get_json(URL) == {"ok": True}
+        assert route.call_count == 2
+        assert any(delay >= MIN_429_DELAY for delay in sleeps)
+        client.close()
+
+    @pytest.mark.respx()
+    def test_unadvertised_429_opens_the_breaker(self, respx_mock) -> None:
+        """A bare 429 still exhausts the source; its sibling call must be suppressed."""
+        route = respx_mock.get(URL).mock(return_value=httpx.Response(429))
+        client = HttpClient(
+            config=Config(
+                max_retries=0,
+                retry_base_delay=0.01,
+                retry_max_delay=0.01,
+                rate_limit_rpm=1000,
+            )
+        )
+        with pytest.raises(RateLimitExceeded) as excinfo:
+            client.get_json(URL)
+        assert excinfo.value.retry_after is not None
+        assert excinfo.value.retry_after >= MIN_429_DELAY
+        assert client.is_throttled
+
+        with pytest.raises(RateLimitExceeded) as suppressed:
+            client.get_json(URL)
+        assert suppressed.value.suppressed is True
+        assert route.call_count == 1
         client.close()
 
     @pytest.mark.respx()

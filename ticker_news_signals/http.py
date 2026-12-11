@@ -30,6 +30,11 @@ RETRYABLE_STATUS: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 504}
 #: buggy value must not turn one throttled call into an hours-long stall.
 MAX_RETRY_AFTER = 60.0
 
+#: Minimum cooldown for a 429 that advertises no ``Retry-After``/reset hint.
+#: The jittered exponential backoff starts well below a second, which is not
+#: enough patience for a bot-management throttle (e.g. Cloudflare) to clear.
+MIN_429_DELAY = 5.0
+
 #: Reminder appended to a throttling error when the source suggests nothing better.
 GENERIC_HINT = (
     "lower TNS_RATE_LIMIT, stagger requests, set the provider's API token "
@@ -320,18 +325,26 @@ class HttpClient:
         return self.get(url, params=params, headers=headers).content
 
     def _throttle_delay(self, exc: httpx.HTTPStatusError, attempt: int) -> float:
-        """How long to wait before retrying a 429, or raise if retries are spent."""
+        """How long to wait before retrying a 429, or raise if retries are spent.
+
+        A 429 with no ``Retry-After``/reset hint gets at least :data:`MIN_429_DELAY`
+        of cooldown: the normal jittered backoff is sub-second, which is too short
+        for a bot-management throttle to clear and just produces another 429.
+        """
         headers = exc.response.headers
         advertised = parse_retry_after(headers, ceiling=self._policy.max_after)
         raw_advertised = parse_retry_after(headers)  # uncapped, for reporting
         if attempt >= self._policy.max_retries:
             cooldown = advertised if advertised is not None else self._policy.delay_for(attempt)
-            if advertised is not None:
-                self._open_breaker(time.monotonic() + min(cooldown, self._policy.max_after))
+            if advertised is None:
+                cooldown = max(cooldown, MIN_429_DELAY)
+            # Always trip the breaker, advertised hint or not: a 429 is still a
+            # source saying it is out of quota for the next caller too.
+            self._open_breaker(time.monotonic() + min(cooldown, self._policy.max_after))
             raise RateLimitExceeded(
                 self.source,
                 f"{self.source} returned HTTP 429 after {attempt + 1} attempt(s)",
-                retry_after=raw_advertised,
+                retry_after=raw_advertised if raw_advertised is not None else cooldown,
                 limit=_header_int(
                     headers, "x-ratelimit-limit", "ratelimit-limit", "x-rate-limit-limit"
                 ),
@@ -346,6 +359,8 @@ class HttpClient:
         delay = self._policy.delay_for(attempt)
         if advertised is not None:
             delay = max(delay, min(advertised, self._policy.max_after))
+        else:
+            delay = max(delay, MIN_429_DELAY)
         self._open_breaker(time.monotonic() + delay)
         return delay
 
