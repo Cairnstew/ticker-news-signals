@@ -23,6 +23,9 @@ htmlcov/
 result
 result-*
 
+# opencode-ci artifacts and usage ledger (scheduled harden workflow)
+.opencode-ci/
+
 # Local cache file written by `cache`/`pull` when TNS_CACHE_PATH is unset.
 ticker_news_signals_cache.sqlite3
 
