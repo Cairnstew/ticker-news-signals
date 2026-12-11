@@ -7,6 +7,9 @@ on:
 jobs:
   test:
     name: lint + typecheck + offline tests
+    # Bot PR branches are created, validated, and merged by opencode-ci itself;
+    # they are routinely deleted before a PR-triggered run can check them out.
+    if: ${{ !startsWith(github.head_ref || github.ref_name, 'opencode/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +36,7 @@ jobs:
 
   build:
     name: build wheel + sdist
+    if: ${{ !startsWith(github.head_ref || github.ref_name, 'opencode/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
