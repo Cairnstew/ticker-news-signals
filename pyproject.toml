@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ticker-news-signals"
-version = "0.2.0"
+version = "0.3.0"
 description = "A standalone, multi-source crypto news-sentiment signal pipeline: keyless headlines, local scoring, per-ticker per-hour signal vectors as JSONL."
 readme = "README.md"
 license = { text = "MIT" }

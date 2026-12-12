@@ -40,8 +40,27 @@ Environment variables (all optional)
 ``TNS_RSS_FEEDS``
     Comma-separated ``name=url`` feed list for the RSS provider. Defaults to a
     curated set of keyless crypto feeds.
+``TNS_GTRENDS``
+    ``1`` enables the keyless Google Trends provider (Daily Search Trends RSS).
+    Default off; the region is taken from ``TNS_COUNTRY``.
 ``TNS_CRYPTOPANIC_TOKEN``
     Optional CryptoPanic auth token; when unset that provider is skipped.
+``TNS_SOCIAL``
+    ``1`` enables the separate social-media signal channel. Default off.
+``TNS_SOCIAL_SOURCES`` / ``TNS_SOCIAL_MAX_RESULTS`` /
+``TNS_SOCIAL_CACHE_TTL`` / ``TNS_SOCIAL_NOVELTY_MINUTES`` /
+``TNS_SOCIAL_MAX_PER_AUTHOR`` / ``TNS_SOCIAL_SENTIMENT``
+    Social channel controls. The scorer defaults to ``ensemble`` because
+    short social text benefits from a second opinion; cache TTL defaults to
+    two minutes, well below the news cache.
+``TNS_REDDIT_SUBS``
+    Comma-separated subreddits the Reddit provider searches.
+``TNS_BLUESKY`` / ``TNS_MASTODON`` / ``TNS_MASTODON_INSTANCES``
+    Enable/disable the keyless Bluesky and Mastodon social providers, and the
+    Mastodon instances their tag timelines are read from.
+``TNS_X_BEARER_TOKEN``
+    Optional X/Twitter bearer token. There is no keyless X path, so the
+    provider is skipped with a recorded reason when unset.
 """
 
 from __future__ import annotations
@@ -213,7 +232,9 @@ class Config:
     # Query shaping.
     language: str = "en"
     country: str = "US"
-    period: str = "1d"
+    #: Provider query window (``h``/``d``). ``None`` means "size it from
+    #: ``lookback_hours``" — pin it via ``TNS_PERIOD`` only to widen the feed.
+    period: str | None = None
     max_results: int = 100
     lookback_hours: int = 1
     novelty_minutes: int = 15
@@ -236,8 +257,28 @@ class Config:
     # RSS provider.
     rss_feeds: tuple[FeedSpec, ...] = DEFAULT_RSS_FEEDS
 
+    # Google Trends provider (keyless Daily Search Trends RSS). Off by default:
+    # the feed is Google infrastructure and most trends are not crypto.
+    gtrends_enabled: bool = False
+
+    # Social channel (keyless platforms; separate from the news vectors).
+    social_enabled: bool = False
+    """Whether ``fetch_result`` also runs the social capability."""
+    social_sources: tuple[str, ...] = ()
+    """Social provider names to use; empty means every available social source."""
+    social_max_results: int = 100
+    social_cache_ttl: float = 120.0
+    social_novelty_minutes: int = 15
+    social_max_posts_per_author: int = 3
+    social_sentiment_backend: str = "ensemble"
+    reddit_subreddits: tuple[str, ...] = ("CryptoCurrency", "Bitcoin", "ethtrader")
+    bluesky_enabled: bool = True
+    mastodon_enabled: bool = True
+    mastodon_instances: tuple[str, ...] = ("mastodon.social",)
+
     # Optional credentials (absent => provider skipped with a reason).
     cryptopanic_token: str | None = None
+    x_bearer_token: str | None = None
 
     extra: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     """Free-form provider-specific settings; used by tests and embedders."""
@@ -250,7 +291,7 @@ class Config:
             sentiment_backend=_env_str("TNS_SENTIMENT", "vader"),
             language=_env_first(("TNS_LANGUAGE", "TICKER_NEWS_LANGUAGE")) or "en",
             country=_env_first(("TNS_COUNTRY", "TICKER_NEWS_COUNTRY")) or "US",
-            period=_env_first(("TNS_PERIOD", "TICKER_NEWS_PERIOD")) or "1d",
+            period=_env_first(("TNS_PERIOD", "TICKER_NEWS_PERIOD")),
             max_results=_env_int("TNS_MAX_RESULTS", 100),
             lookback_hours=_env_int("TNS_LOOKBACK_HOURS", 1),
             novelty_minutes=_env_int("TNS_NOVELTY_MINUTES", 15),
@@ -266,7 +307,21 @@ class Config:
             cache_max_entries=_env_int("TNS_CACHE_MAX_ENTRIES", 2000),
             cache_max_bytes=_env_int("TNS_CACHE_MAX_BYTES", 10 * 1024 * 1024),
             rss_feeds=default_rss_feeds(),
+            gtrends_enabled=_env_bool("TNS_GTRENDS", False),
+            social_enabled=_env_bool("TNS_SOCIAL", False),
+            social_sources=_env_tuple("TNS_SOCIAL_SOURCES") or (),
+            social_max_results=_env_int("TNS_SOCIAL_MAX_RESULTS", 100),
+            social_cache_ttl=_env_float("TNS_SOCIAL_CACHE_TTL", 120.0),
+            social_novelty_minutes=_env_int("TNS_SOCIAL_NOVELTY_MINUTES", 15),
+            social_max_posts_per_author=_env_int("TNS_SOCIAL_MAX_PER_AUTHOR", 3),
+            social_sentiment_backend=_env_str("TNS_SOCIAL_SENTIMENT", "ensemble"),
+            reddit_subreddits=_env_tuple("TNS_REDDIT_SUBS")
+            or ("CryptoCurrency", "Bitcoin", "ethtrader"),
+            bluesky_enabled=_env_bool("TNS_BLUESKY", True),
+            mastodon_enabled=_env_bool("TNS_MASTODON", True),
+            mastodon_instances=_env_tuple("TNS_MASTODON_INSTANCES") or ("mastodon.social",),
             cryptopanic_token=_env_opt("TNS_CRYPTOPANIC_TOKEN"),
+            x_bearer_token=_env_opt("TNS_X_BEARER_TOKEN"),
         )
         return config.with_overrides(**overrides)
 

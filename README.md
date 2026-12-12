@@ -23,12 +23,23 @@ $ ticker-news-signals pull --ticker ETH/USD --report
   Redundant independent publishers are deliberate: a story covered by several
   sources is reconciled into one well-covered article, and a single feed
   going down never empties an hour. Optional providers light up when a
-  credential is present (CryptoPanic via `TNS_CRYPTOPANIC_TOKEN`); a missing
-  credential **skips with a recorded reason**, never fails the run.
+  credential is present (CryptoPanic via `TNS_CRYPTOPANIC_TOKEN`, Google
+  Trends via `TNS_GTRENDS=1`); a missing credential **skips with a recorded
+  reason**, never fails the run. Google Trends is the keyless Daily Search
+  Trends RSS feed, ticker-filtered so it can only add an article when the asset
+  itself trends — an attention flag, not a sentiment source (see
+  `providers/gtrends.py`).
 - **Cross-source reconciliation.** The same story re-published across feeds
   collapses into one article (URL + tracking-parameter aware), while *every*
   source that carried it is remembered — so each hour's vector reports how
   broadly a story was covered, not how many copies were fetched.
+- **A separate social channel.** `--social` adds keyless **Bluesky** and
+  **Mastodon** posts alongside the news vectors. Social is its own
+  `social_signals` stream: `sentiment_score` stays the plain mean (comparable
+  with news), while `engagement_weighted_score` weights each post by
+  likes/reposts/replies and caps how much one author can own an hour. Posts
+  are de-duplicated by platform-scoped URL *and* normalised text, so bot
+  copypasta does not inflate the count. The canonical news schema is untouched.
 - **Historical reconstruction.** `history` answers the pipeline's question one
   axis in the past, rebuilding per-bucket signal vectors from the Wayback
   Machine's archived RSS feeds (keyless) with honest per-source coverage —
@@ -61,7 +72,7 @@ $ ticker-news-signals pull --ticker ETH/USD --report
   `novelty_flag`) is unchanged. Richer fields (cross-source counts,
   sentiment spread, sources, top headlines) are available via `--extended`
   or the full result envelope.
-- **Offline test suite.** 130+ tests, all mocked — CI and `pytest` never
+- **Offline test suite.** 240+ tests, all mocked — CI and `pytest` never
   touch the network.
 
 ## Setup
@@ -111,8 +122,47 @@ result.resolved_name              # "Bitcoin"
 result.vectors[0].to_record()     # canonical + source_count, sentiment_std, sources, top_headlines
 result.data_quality.sources_used  # ("gnews", "rss:coindesk", ...)
 result.data_quality.errors        # tolerated failures, provenance, skips, throttles
-result.articles                   # the unique deduped headlines behind the signals
+result.articles                   # every unique deduped headline the fetch returned (see below)
 ```
+
+`result.articles` is the full deduplicated set from every source — it is **not**
+filtered to the lookback window; only `result.vectors` are. For the windowed
+subset use `fetch_news` below.
+
+### The social channel
+
+```python
+result = fetch_result("BTC", lookback_hours=3, include_social=True)
+
+result.social_posts      # (SocialPost(platform="bluesky", author=..., likes=...), ...)
+result.social_vectors    # per-hour SignalVector(channel="social", ...)
+result.social_vectors[0].to_record()
+# {"ticker": "BTC_USD", "timestamp": "...", "sentiment_score": -0.09,
+#  "article_count": 51, "channel": "social", "sources": ["bluesky", ...],
+#  "unique_authors": 40, "engagement": 18422,
+#  "engagement_weighted_score": -0.15, "top_posts": [...]}
+```
+
+Social is off by default (`TNS_SOCIAL=0`); the `--social` CLI flag or
+`include_social=True` enables it for one call. Bluesky and Mastodon are
+keyless; X/Twitter has no keyless path and is not part of the default set.
+
+### Current news in a rolling window
+
+```python
+from ticker_news_signals.pipeline import fetch_news
+
+for article in fetch_news("BTC", lookback_hours=3):
+    print(article.published_date, article.publisher, article.title)
+```
+
+`fetch_news` runs the same multi-source fetch as `fetch_result`, keeps only the
+deduplicated, ticker-relevant headlines inside the trailing window (undated feed
+entries count as "now", future-dated ones are clamped to now), and sorts them
+newest first. "Relevant" is a whole-word title/summary match against the ticker's
+terms — the same rule the RSS provider uses — so general crypto trending
+headlines about other assets are dropped. Use `fetch_result` when you also need
+the per-hour vectors or the quality block.
 
 ### Lower-level pieces
 
@@ -138,7 +188,10 @@ ticker-news-signals pull --ticker SOL --markdown           # fenced markdown blo
 ticker-news-signals pull --ticker ETH --metrics            # one flat JSON row (pipelines)
 ticker-news-signals pull --ticker ETH --json               # full envelope + data_quality
 ticker-news-signals pull --ticker ETH --extended           # richer JSONL records
+ticker-news-signals pull --ticker ETH --social --json      # + social_signals/social_posts
+ticker-news-signals pull --ticker ETH --social --social-sources bluesky
 ticker-news-signals pull --ticker ETH --sources gnews,rss --sentiment lexicon
+ticker-news-signals pull --ticker ETH --sources gtrends        # opt-in; needs TNS_GTRENDS=1
 ticker-news-signals pull --ticker ETH --show-errors        # quality block on stderr
 ticker-news-signals history --ticker ETH --from 2026-01-01 --to 2026-01-07  # archived/EOD vectors
 ticker-news-signals history --ticker BTC --granularity hour --from 2026-01-08 --to 2026-01-09 --json
@@ -222,7 +275,8 @@ metrics rows).
 
 A guided, fully-live notebook lives in [`notebooks/pipeline.ipynb`](notebooks/pipeline.ipynb):
 multi-source fetches, cross-source dedupe, sentiment backends, resolution,
-export round-trips, metrics rows, caching, and the reliability story. It is
+export round-trips, metrics rows, caching, the opt-in Google Trends attention
+source, the query store, and the reliability/history story. It is
 generated programmatically (like tickerkit's notebook tooling) so it stays a
 deterministic source of truth:
 
@@ -240,12 +294,17 @@ only on the package itself — no pandas required.
 Zed discovers notebook kernels through `jupyter kernelspec list`, so a
 notebook with no registered kernel just reports "no kernel".
 `tools/install_kernel.py` writes a `ticker-news-signals` kernelspec whose
-`argv` names the project interpreter **by absolute path** (`.venv/bin/python`,
-or the `nix develop` python). The venv's own `python3` spec is not enough: its
+`argv` names the project interpreter **by absolute path** (`.direnv/python`
+when direnv has loaded the flake shell, else `.venv/bin/python`, else the
+`nix develop` python). The venv's own `python3` spec is not enough: its
 `argv` is a bare `python`, resolved through `PATH`, so which interpreter
 actually runs depends on how the editor was launched — and a cell can end up
 importing a different `ticker-news-signals`, or none, than the one you are
-testing.
+testing. `.envrc` refreshes the spec on every direnv load with the display
+name **“ticker-news-signals (nix dev shell)”**, so the kernel picker says which
+environment it is instead of a bare “Python 3.14.7”. The spec also pins
+`PYTHONPATH` to the checkout, so the kernel imports the working tree even when
+the editor/server that launches it never ran `.envrc`.
 
 ```bash
 python tools/install_kernel.py          # from a venv or `nix develop`
@@ -257,6 +316,43 @@ kernel via `jupyter.kernel_selections`. Re-run `install_kernel.py` after any
 recreation of the virtualenv, and `nix run .#notebook` (or
 `tools/validate_notebook.py`) executes the notebook under that same kernel so
 what Zed runs is exactly what CI tested.
+
+### Opening it in VS Code — direnv auto-loads the dev shell
+
+[`.envrc`](.envrc) enters the flake dev shell with `use flake` (nix-direnv
+caches it), so the [direnv extension](https://marketplace.visualstudio.com/items?itemName=mkhl.direnv)
+gives terminals, tasks and `${env:…}` substitutions the same environment as
+`nix develop`:
+
+```bash
+direnv allow        # once per checkout; re-run after editing .envrc
+code .
+```
+
+`.envrc` also refreshes a `.direnv/python` symlink, which
+[`.vscode/settings.json`](.vscode/settings.json) uses as
+`python.defaultInterpreterPath` — the Python extension cannot follow direnv's
+`PATH`, and this gives it a stable interpreter (with `ipykernel`) across
+environment rebuilds. It also keeps the Jupyter kernelspec current, displayed
+as **“ticker-news-signals (nix dev shell)”**; pick that kernel if the notebook
+does not select it automatically. The same settings enable pytest and
+Ruff-on-save; [`tasks.json`](.vscode/tasks.json) adds test / lint / format /
+notebook build+validate tasks and [`launch.json`](.vscode/launch.json) debug
+configurations. `extensions.json` lists the recommended extensions.
+
+Pip/venv users are unaffected: VS Code still auto-discovers `.venv` for
+scripts and tests, but the notebook kernel picker filters it out in favour of
+the direnv interpreter (`jupyter.kernels.excludePythonEnvironments`) — delete
+that entry from `.vscode/settings.json` if you want notebooks in the venv.
+If an interpreter was already selected for the workspace, use **Python: Select
+Interpreter** — an explicit selection is stored in workspace state and wins
+over the default path.
+
+Prefer launching `code .` from this repo (or a clean shell). `.envrc` now
+**replaces** `PYTHONPATH` instead of extending it: an editor started from
+another project's direnv shell would otherwise inherit that project's
+site-packages, making `import ipykernel` fail inside this env — which VS Code
+misreports as "ipykernel is not installed".
 
 ## Output shapes
 
@@ -313,6 +409,7 @@ See [`.env.example`](.env.example) for the full list. The important ones:
 | `TNS_SOURCES` | all | comma-separated provider names to use |
 | `TNS_SENTIMENT` | `vader` | sentiment backend (`vader`, `lexicon`, `ensemble`; plus `cryptobert` with `[ml]`) |
 | `TNS_CRYPTOPANIC_TOKEN` | — | enables the CryptoPanic provider |
+| `TNS_GTRENDS` | — | `1` enables the keyless Google Trends provider (region from `TNS_COUNTRY`) |
 | `TNS_RSS_FEEDS` | curated set | `name=url` feeds for the rss provider |
 | `TNS_LOOKBACK_HOURS` | `1` | default aggregation window |
 | `TNS_NOVELTY_MINUTES` | `15` | age that marks an hour as novel |
@@ -438,6 +535,7 @@ ticker_news_signals/
         base.py          # NewsProvider contract + ProviderContext
         gnews.py         # keyless Google News RSS
         bingnews.py      # keyless Bing News search RSS (per-ticker + trending)
+        gtrends.py       # keyless Daily Search Trends RSS, ticker-filtered (opt-in)
         rss.py           # configurable keyless feeds, ticker-filtered
         wayback.py       # HISTORY: reconstruct headlines from archived RSS
         cryptopanic.py   # optional, credential-gated

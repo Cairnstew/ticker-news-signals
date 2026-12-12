@@ -56,6 +56,7 @@
             httpx
             feedparser
             pytest
+            respx
             # Notebook + kernel support (tools/build_notebook.py,
             # tools/validate_notebook.py, tools/install_kernel.py).
             nbformat

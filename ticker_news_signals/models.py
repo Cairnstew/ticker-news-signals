@@ -4,6 +4,8 @@ Data-carrying types:
 
 - :class:`NewsArticle` — one headline as returned by any provider, normalised
   to plain strings plus a parsed timestamp and the ``source`` it came from.
+- :class:`SocialPost` — one social-media message with its platform, author and
+  engagement counts; the carrier for the separate social signal channel.
 - :class:`SignalVector` — one per-ticker, per-hour aggregate: the mean
   sentiment across that hour's headlines, the article count, and a novelty
   flag. :meth:`SignalVector.to_dict` returns the **canonical five-field
@@ -13,8 +15,8 @@ Data-carrying types:
   :class:`RateLimitInfo`, :class:`SkippedSource`, :class:`MissingField`) and
   the :class:`DataQuality` block that bundles them, so a missing value is
   always explained and never mistaken for a real zero.
-- :class:`SignalResult` — everything a fetch produced: the vectors, the
-  quality block, and the resolved asset.
+- :class:`SignalResult` — everything a fetch produced: the news vectors, the
+  optional social channel, the quality block, and the resolved asset.
 
 Every ``to_dict()`` here returns JSON-ready primitives (str/int/float/bool/
 list/dict/None): no datetimes, no Decimals, no surprise keys.
@@ -145,6 +147,97 @@ class NewsArticle:
         return f"[{stamp}] {origin}{self.publisher}: {self.title}"
 
 
+# --------------------------------------------------------------------------- social
+
+
+@dataclass(slots=True)
+class SocialPost:
+    """One social-media message, normalised from any platform's API.
+
+    Social is a separate signal channel from news, so the fields a platform
+    actually exposes (author, engagement, language, platform-provided label)
+    are carried explicitly rather than flattened into :class:`NewsArticle`.
+    Engagement is kept as raw counts; the weighting policy lives in
+    :mod:`ticker_news_signals.social` so the model stays a pure carrier.
+    """
+
+    platform: str
+    author: str = ""
+    text: str = ""
+    url: str = ""
+    posted_at: str = ""  # raw string as the platform reported it
+    likes: int = 0
+    reposts: int = 0
+    replies: int = 0
+    followers: int = 0
+    lang: str = ""
+    #: Platform-provided sentiment label when one exists (e.g. StockTwits'
+    #: ``Bullish``/``Bearish``); ``None`` when the platform has no such field.
+    label: str | None = None
+
+    @property
+    def posted_dt(self) -> datetime | None:
+        """The parsed post time as an aware UTC datetime, or ``None``."""
+        return parse_article_date(self.posted_at)
+
+    @property
+    def engagement(self) -> int:
+        """Raw engagement: likes + 2×reposts + replies (negative counts clamped)."""
+        return max(0, self.likes) + 2 * max(0, self.reposts) + max(0, self.replies)
+
+    @property
+    def dedupe_key(self) -> str:
+        """Platform-scoped identity: canonical URL, falling back to the text.
+
+        Cross-platform copies are intentionally *not* collapsed — the number
+        of platforms carrying a story is itself a signal.
+        """
+        url = self.url.strip().lower()
+        if url:
+            url = url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+            return f"{self.platform}:{url}"
+        return f"{self.platform}:{' '.join(self.text.lower().split())}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready dict (always primitive leaves)."""
+        return {
+            "platform": self.platform,
+            "author": self.author,
+            "text": self.text,
+            "url": self.url,
+            "posted_at": self.posted_at,
+            "likes": self.likes,
+            "reposts": self.reposts,
+            "replies": self.replies,
+            "followers": self.followers,
+            "lang": self.lang,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SocialPost:
+        """Rebuild from :meth:`to_dict` output."""
+        label = data.get("label")
+        return cls(
+            platform=str(data.get("platform") or ""),
+            author=str(data.get("author") or ""),
+            text=str(data.get("text") or ""),
+            url=str(data.get("url") or ""),
+            posted_at=str(data.get("posted_at") or ""),
+            likes=int(_finite(data.get("likes")) or 0),
+            reposts=int(_finite(data.get("reposts")) or 0),
+            replies=int(_finite(data.get("replies")) or 0),
+            followers=int(_finite(data.get("followers")) or 0),
+            lang=str(data.get("lang") or ""),
+            label=None if label is None else str(label),
+        )
+
+    def __str__(self) -> str:
+        stamp = self.posted_at or "?"
+        who = f"{self.author} " if self.author else ""
+        return f"[{stamp}] {self.platform} {who}({self.engagement}): {self.text}"
+
+
 # --------------------------------------------------------------------------- signals
 
 
@@ -173,6 +266,20 @@ class SignalVector:
     sources: tuple[str, ...] = ()
     top_headlines: tuple[str, ...] = ()
 
+    # -- channel + social-only detail (extended; never in to_dict) --
+    #: The signal channel this vector belongs to. ``"news"`` is the existing
+    #: NEWS+TRENDING stream; ``"social"`` is the social-media stream.
+    channel: str = "news"
+    #: Social-only: distinct authors in the bucket.
+    unique_authors: int = 0
+    #: Social-only: total raw engagement in the bucket.
+    engagement: int = 0
+    #: Social-only: engagement-weighted mean sentiment (``sentiment_score``
+    #: stays the unweighted mean so news and social stay comparable).
+    engagement_weighted_score: float = 0.0
+    #: Social-only: the most-engaged posts that drove the bucket.
+    top_posts: tuple[str, ...] = ()
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SignalVector:
         """Build from a previously-exported JSON record (e.g. a JSONL line)."""
@@ -182,6 +289,9 @@ class SignalVector:
         headlines = data.get("top_headlines") or ()
         if isinstance(headlines, str):
             headlines = (headlines,)
+        posts = data.get("top_posts") or ()
+        if isinstance(posts, str):
+            posts = (posts,)
         return cls(
             ticker=str(data.get("ticker") or ""),
             timestamp=str(data.get("timestamp") or ""),
@@ -193,6 +303,11 @@ class SignalVector:
             scorer_std=float(data.get("scorer_std") or 0.0),
             sources=tuple(str(s) for s in sources),
             top_headlines=tuple(str(h) for h in headlines),
+            channel=str(data.get("channel") or "news"),
+            unique_authors=int(_finite(data.get("unique_authors")) or 0),
+            engagement=int(_finite(data.get("engagement")) or 0),
+            engagement_weighted_score=float(data.get("engagement_weighted_score") or 0.0),
+            top_posts=tuple(str(p) for p in posts),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -210,6 +325,7 @@ class SignalVector:
         record = self.to_dict()
         record.update(
             {
+                "channel": self.channel,
                 "source_count": self.source_count,
                 "sentiment_std": self.sentiment_std,
                 "scorer_std": self.scorer_std,
@@ -217,6 +333,15 @@ class SignalVector:
                 "top_headlines": list(self.top_headlines),
             }
         )
+        if self.channel == "social":
+            record.update(
+                {
+                    "unique_authors": self.unique_authors,
+                    "engagement": self.engagement,
+                    "engagement_weighted_score": self.engagement_weighted_score,
+                    "top_posts": list(self.top_posts),
+                }
+            )
         return record
 
     def to_json(self, *, indent: int | None = None, sort_keys: bool = True) -> str:
@@ -443,7 +568,15 @@ class SignalResult:
     query: str = ""
     resolved_symbol: str = ""
     resolved_name: str | None = None
+    #: Every unique headline the fetch returned — not only the ones inside the
+    #: aggregation window. Use :func:`~ticker_news_signals.pipeline.fetch_news`
+    #: (or ``articles_in_window``) when you want the windowed subset.
     articles: tuple[NewsArticle, ...] = ()
+    #: The social-media channel, kept separate from :attr:`vectors` so the
+    #: canonical news stream is never mixed with engagement-weighted posts.
+    social_vectors: list[SignalVector] = field(default_factory=list)
+    #: Every unique social post the fetch returned (windowed by the caller).
+    social_posts: tuple[SocialPost, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready envelope body (used by ``--json`` and the export layer).
@@ -461,6 +594,8 @@ class SignalResult:
             "generated_at": _iso(self.generated_at),
             "signals": [v.to_record() for v in self.vectors],
             "articles": [a.to_dict() for a in self.articles],
+            "social_signals": [v.to_record() for v in self.social_vectors],
+            "social_posts": [p.to_dict() for p in self.social_posts],
             "data_quality": self.data_quality.to_dict(),
         }
 
@@ -486,6 +621,8 @@ class SignalResult:
             resolved_symbol=str(resolved.get("symbol") or "") if isinstance(resolved, dict) else "",
             resolved_name=resolved.get("name") if isinstance(resolved, dict) else None,
             articles=tuple(NewsArticle.from_dict(a) for a in data.get("articles") or ()),
+            social_vectors=[SignalVector.from_dict(v) for v in data.get("social_signals") or ()],
+            social_posts=tuple(SocialPost.from_dict(p) for p in data.get("social_posts") or ()),
         )
 
     @classmethod
@@ -717,5 +854,6 @@ __all__ = [
     "SignalResult",
     "SignalVector",
     "SkippedSource",
+    "SocialPost",
     "SourceErrorRecord",
 ]

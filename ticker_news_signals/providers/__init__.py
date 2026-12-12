@@ -9,17 +9,25 @@ from __future__ import annotations
 
 from .base import NewsProvider, ProviderContext
 from .bingnews import BingNewsProvider
+from .bluesky import BlueskyProvider
 from .cryptopanic import CryptoPanicProvider
 from .gnews import GNewsProvider
+from .gtrends import GtrendsProvider
+from .mastodon import MastodonProvider
 from .rss import RssProvider
 
 #: Default provider set. Order is resolution-priority / display order only —
 #: the orchestrator fans out over all of them concurrently.
+#: ``gtrends`` is registered but reports itself unavailable until
+#: ``TNS_GTRENDS=1``, the same "skip with a reason" shape as CryptoPanic.
 _DEFAULT: list[type[NewsProvider]] = [
     GNewsProvider,
     RssProvider,
     BingNewsProvider,
     CryptoPanicProvider,
+    GtrendsProvider,
+    BlueskyProvider,
+    MastodonProvider,
 ]
 
 #: The live registry. Mutated in place by :func:`register`.
@@ -61,8 +69,11 @@ def select(names: tuple[str, ...]) -> tuple[type[NewsProvider], ...]:
 __all__ = [
     "PROVIDERS",
     "BingNewsProvider",
+    "BlueskyProvider",
     "CryptoPanicProvider",
     "GNewsProvider",
+    "GtrendsProvider",
+    "MastodonProvider",
     "NewsProvider",
     "ProviderContext",
     "RssProvider",

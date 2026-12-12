@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "test: pytest",
+      "type": "shell",
+      "command": "python -m pytest -q",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "lint: ruff",
+      "type": "shell",
+      "command": "ruff check ticker_news_signals/ cli.py tests/ tools/",
+      "problemMatcher": []
+    },
+    {
+      "label": "format: ruff",
+      "type": "shell",
+      "command": "ruff format ticker_news_signals/ cli.py tests/ tools/",
+      "problemMatcher": []
+    },
+    {
+      "label": "notebook: build",
+      "type": "shell",
+      "command": "python tools/build_notebook.py",
+      "problemMatcher": []
+    },
+    {
+      "label": "notebook: validate (live)",
+      "type": "shell",
+      "command": "python tools/validate_notebook.py",
+      "problemMatcher": []
+    }
+  ]
+}

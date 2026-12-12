@@ -76,6 +76,13 @@ def flat_metrics(result: SignalResult) -> dict[str, Any]:
     scores = [v.sentiment_score for v in vectors]
     articles = sum(v.article_count for v in vectors)
     sources = sorted({s for v in vectors for s in v.sources})
+    social = result.social_vectors
+    social_scores = [v.sentiment_score for v in social]
+    social_weighted = [v.engagement_weighted_score for v in social]
+    news_by_hour = {v.timestamp: v.sentiment_score for v in vectors}
+    divergences = [
+        v.sentiment_score - news_by_hour[v.timestamp] for v in social if v.timestamp in news_by_hour
+    ]
     quality = result.data_quality
     return {
         "ticker": result.ticker,
@@ -103,6 +110,19 @@ def flat_metrics(result: SignalResult) -> dict[str, Any]:
         "rate_limited_count": len(quality.rate_limited),
         "skipped_count": len(quality.skipped),
         "missing_count": len(quality.missing),
+        # Social channel (empty/None when it was not requested).
+        "social_hours": len(social),
+        "social_posts": sum(v.article_count for v in social),
+        "mean_social_sentiment": round(sum(social_scores) / len(social_scores), 4)
+        if social_scores
+        else None,
+        "mean_social_weighted": round(sum(social_weighted) / len(social_weighted), 4)
+        if social_weighted
+        else None,
+        "social_platforms": ",".join(sorted({s for v in social for s in v.sources})),
+        "news_social_divergence": round(sum(divergences) / len(divergences), 4)
+        if divergences
+        else None,
     }
 
 
@@ -129,6 +149,27 @@ def signals_table(result: SignalResult, *, indent: str = "") -> str:
     return table(
         ["hour (UTC)", "sentiment", "spread", "n", "src", "novel"],
         _vector_rows(result.vectors),
+        indent=indent,
+    )
+
+
+def social_signals_table(result: SignalResult, *, indent: str = "") -> str:
+    """The social channel's per-hour table (engagement-aware columns)."""
+    rows = [
+        [
+            v.timestamp,
+            fmt_score(v.sentiment_score),
+            fmt_score(v.engagement_weighted_score),
+            str(v.article_count),
+            str(v.unique_authors),
+            str(v.source_count),
+            "yes" if v.novelty_flag else "",
+        ]
+        for v in result.social_vectors
+    ]
+    return table(
+        ["hour (UTC)", "sentiment", "weighted", "posts", "authors", "src", "novel"],
+        rows,
         indent=indent,
     )
 
@@ -243,6 +284,15 @@ def render_report(result: SignalResult, *, indent: str = "") -> str:
         "",
         "signals",
         signals_table(result, indent=indent + "  "),
+        *(
+            [
+                "",
+                "social signals",
+                social_signals_table(result, indent=indent + "  "),
+            ]
+            if result.social_vectors
+            else []
+        ),
         "",
         "sources",
         sources_table(result, indent=indent + "  "),
@@ -275,6 +325,21 @@ def render_markdown(result: SignalResult) -> str:
         )
     if not result.vectors:
         lines.append("| - | - | - | - | - | - |")
+    if result.social_vectors:
+        lines += [
+            "",
+            "## Social signals",
+            "",
+            "| hour (UTC) | sentiment | weighted | posts | authors | platforms | novel |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for v in result.social_vectors:
+            lines.append(
+                f"| {v.timestamp} | {fmt_score(v.sentiment_score)} | "
+                f"{fmt_score(v.engagement_weighted_score)} | {v.article_count} | "
+                f"{v.unique_authors} | {', '.join(v.sources) or NA} | "
+                f"{'yes' if v.novelty_flag else ''} |"
+            )
     if quality.missing or quality.errors or quality.skipped:
         lines += ["", "## Quality", "```", quality_block(result), "```"]
     return "\n".join(lines)
@@ -290,6 +355,7 @@ __all__ = [
     "render_markdown",
     "render_report",
     "signals_table",
+    "social_signals_table",
     "sources_table",
     "table",
 ]

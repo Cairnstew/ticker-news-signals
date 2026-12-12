@@ -18,6 +18,7 @@ from ticker_news_signals.providers.base import ProviderContext
 from ticker_news_signals.providers.bingnews import SEARCH_URL, BingNewsProvider
 from ticker_news_signals.providers.cryptopanic import API_BASE, CryptoPanicProvider
 from ticker_news_signals.providers.gnews import GNewsProvider
+from ticker_news_signals.providers.gtrends import TRENDS_RSS_URL, GtrendsProvider
 from ticker_news_signals.providers.rss import RssProvider
 from ticker_news_signals.resolve import resolve_ticker
 
@@ -300,6 +301,119 @@ class TestCryptoPanicProvider:
         http.close()
 
 
+_TRENDS_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:ht="https://trends.google.com/trending/rss" version="2.0">
+  <channel>
+    <title>Daily Search Trends</title>
+    <link>https://trends.google.com/trending/rss?geo=US</link>
+    <item>
+      <title>ethereum</title>
+      <ht:approx_traffic>5000+</ht:approx_traffic>
+      <pubDate>Tue, 24 Nov 2026 04:50:00 -0800</pubDate>
+      <ht:news_item>
+        <ht:news_item_title>Ethereum ETF inflows hit record</ht:news_item_title>
+        <ht:news_item_url>https://news.example/eth-etf</ht:news_item_url>
+        <ht:news_item_source>CoinWire</ht:news_item_source>
+      </ht:news_item>
+    </item>
+    <item>
+      <title>katherine heigl</title>
+      <ht:approx_traffic>200+</ht:approx_traffic>
+      <pubDate>Tue, 24 Nov 2026 04:40:00 -0800</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+class TestGtrendsProvider:
+    def test_disabled_by_default(self) -> None:
+        ok, reason = GtrendsProvider.available(Config())
+        assert ok is False
+        assert reason is not None and "TNS_GTRENDS" in reason
+
+    def test_enabled_when_configured(self) -> None:
+        ok, reason = GtrendsProvider.available(_fast_config(gtrends_enabled=True))
+        assert ok is True
+        assert reason is None
+
+    def test_supports_news_only(self) -> None:
+        # TRENDING would inject unrelated regional trends into every ticker.
+        assert GtrendsProvider.supports == frozenset({Capability.NEWS})
+
+    @pytest.mark.respx()
+    def test_filters_terms_and_builds_articles(self, respx_mock) -> None:
+        respx_mock.get(TRENDS_RSS_URL, params={"geo": "US"}).mock(
+            return_value=httpx.Response(200, content=_TRENDS_RSS.encode("utf-8"))
+        )
+        config = _fast_config(gtrends_enabled=True)
+        http = HttpClient(config=config)
+        provider = GtrendsProvider(_ctx(config, http))
+
+        articles = provider.fetch_news(ASSET, max_results=10)
+        assert len(articles) == 1  # "katherine heigl" is filtered out
+        article = articles[0]
+        assert article.title == "ethereum"
+        assert article.source == "gtrends:US"
+        assert article.publisher == "CoinWire"
+        assert article.url == "https://news.example/eth-etf"
+        assert article.description == "5000+ searches · Ethereum ETF inflows hit record"
+        assert article.published_dt is not None
+
+        assert provider.ctx.provenance["gtrends:US"].article_count == 1
+        assert provider.ctx.provenance["gtrends:US"].cached is False
+        http.close()
+
+    @pytest.mark.respx()
+    def test_no_matching_term_returns_empty(self, respx_mock) -> None:
+        respx_mock.get(TRENDS_RSS_URL, params={"geo": "US"}).mock(
+            return_value=httpx.Response(200, content=_TRENDS_RSS.encode("utf-8"))
+        )
+        config = _fast_config(gtrends_enabled=True)
+        http = HttpClient(config=config)
+        provider = GtrendsProvider(_ctx(config, http))
+        assert provider.fetch_news(resolve_ticker("SOL"), max_results=10) == ()
+        assert provider.ctx.provenance["gtrends:US"].article_count == 0
+        http.close()
+
+    @pytest.mark.respx()
+    def test_response_is_cached_second_call_is_free(self, respx_mock) -> None:
+        route = respx_mock.get(TRENDS_RSS_URL, params={"geo": "US"}).mock(
+            return_value=httpx.Response(200, content=_TRENDS_RSS.encode("utf-8"))
+        )
+        config = _fast_config(gtrends_enabled=True)
+        http = HttpClient(config=config)
+        provider = GtrendsProvider(_ctx(config, http))
+        assert len(provider.fetch_news(ASSET, max_results=10)) == 1
+        assert len(provider.fetch_news(ASSET, max_results=10)) == 1
+        assert route.call_count == 1
+        assert provider.ctx.provenance["gtrends:US"].cached is True
+        http.close()
+
+    @pytest.mark.respx()
+    def test_429_propagates_as_rate_limit(self, respx_mock) -> None:
+        respx_mock.get(TRENDS_RSS_URL, params={"geo": "US"}).mock(return_value=httpx.Response(429))
+        config = _fast_config(gtrends_enabled=True, max_retries=0)
+        http = HttpClient(config=config)
+        provider = GtrendsProvider(_ctx(config, http))
+        with pytest.raises(RateLimitExceeded):
+            provider.fetch_news(ASSET, max_results=10)
+        http.close()
+
+    @pytest.mark.respx()
+    def test_empty_feed_is_reported_as_missing(self, respx_mock) -> None:
+        empty = b'<?xml version="1.0"?><rss xmlns:ht="https://trends.google.com/trending/rss" version="2.0"><channel><title>Daily Search Trends</title></channel></rss>'
+        respx_mock.get(TRENDS_RSS_URL, params={"geo": "US"}).mock(
+            return_value=httpx.Response(200, content=empty)
+        )
+        config = _fast_config(gtrends_enabled=True)
+        http = HttpClient(config=config)
+        provider = GtrendsProvider(_ctx(config, http))
+        assert provider.fetch_news(ASSET, max_results=10) == ()
+        assert any(m.field == "gtrends.US" for m in provider.ctx.missing)
+        http.close()
+
+
 class TestGNewsProvider:
     def test_fetch_news_uses_search_and_records(self, monkeypatch) -> None:
         class FakeClient:
@@ -341,6 +455,14 @@ class TestRegistry:
         from ticker_news_signals.providers import select
 
         assert select(("bingnews",)) == (BingNewsProvider,)
+        assert select(("gtrends",)) == (GtrendsProvider,)
+
+    def test_gtrends_is_registered_but_opt_in(self) -> None:
+        from ticker_news_signals.providers import registry
+
+        assert GtrendsProvider in registry()
+        ok, reason = GtrendsProvider.available(Config())
+        assert ok is False and reason is not None
 
 
 class TestDefaultFeeds:

@@ -108,6 +108,140 @@ class TestFetchSignals:
             json.dumps(vector.to_dict())
 
 
+class TestFetchNews:
+    def test_returns_deduped_window_newest_first(self) -> None:
+        # A is inside the 1h window and appears from both capabilities; B is
+        # also inside; C (13:15) is outside the 14:30-1h cutoff.
+        client = _client_with(search=[_ENTRY_A, _ENTRY_C], topic=[_ENTRY_A, _ENTRY_B])
+        news = pipeline.fetch_news("ETH/USD", lookback_hours=1, client=client, now=NOW)
+
+        assert [a.url for a in news] == [
+            "https://example.com/a",
+            "https://example.com/b",
+        ]
+
+    def test_articles_outside_the_window_are_excluded(self) -> None:
+        old = {
+            "title": "Ancient Ethereum history",
+            "published date": "Sun, 27 Sep 2026 05:00:00 GMT",
+            "url": "https://example.com/old",
+        }
+        client = _client_with(topic=[old, _ENTRY_C])
+        assert pipeline.fetch_news("ETH/USD", lookback_hours=1, client=client, now=NOW) == ()
+
+    def test_undated_article_counts_as_now(self) -> None:
+        client = _client_with(
+            topic=[
+                {
+                    "title": "Fresh Ethereum news but undated",
+                    "url": "https://example.com/x",
+                }
+            ]
+        )
+        news = pipeline.fetch_news("ETH/USD", lookback_hours=1, client=client, now=NOW)
+        assert [a.title for a in news] == ["Fresh Ethereum news but undated"]
+
+    def test_unrelated_trending_headline_is_dropped(self) -> None:
+        unrelated = {
+            "title": "Solana hack drains a bridge",
+            "published date": "Sun, 27 Sep 2026 14:25:00 GMT",
+            "url": "https://example.com/solana",
+        }
+        client = _client_with(topic=[unrelated, _ENTRY_A])
+        news = pipeline.fetch_news("ETH/USD", lookback_hours=1, client=client, now=NOW)
+        assert [a.url for a in news] == ["https://example.com/a"]
+
+
+class TestArticlesInWindow:
+    def _article(self, title: str, published: str, url: str):
+        from ticker_news_signals.models import NewsArticle
+
+        return NewsArticle(title=title, published_date=published, url=url)
+
+    def test_filters_and_sorts_newest_first(self) -> None:
+        a = self._article("a", "Sun, 27 Sep 2026 14:20:00 GMT", "u-a")
+        b = self._article("b", "Sun, 27 Sep 2026 14:05:00 GMT", "u-b")
+        c = self._article("c", "Sun, 27 Sep 2026 13:15:00 GMT", "u-c")
+
+        got = pipeline.articles_in_window([c, a, b], hours=1, end=NOW)
+        assert [item.title for item in got] == ["a", "b"]
+
+    def test_undated_and_future_are_clamped_to_the_window_end(self) -> None:
+        undated = self._article("undated", "", "u-undated")
+        future = self._article("future", "Sun, 27 Sep 2026 16:00:00 GMT", "u-future")
+
+        got = pipeline.articles_in_window([undated, future], hours=1, end=NOW)
+        assert [item.title for item in got] == ["undated", "future"]
+
+    def test_negative_window_is_rejected(self) -> None:
+        import pytest
+
+        with pytest.raises(ValueError):
+            pipeline.articles_in_window([], hours=-1, end=NOW)
+
+
+class TestFeedPeriodSizing:
+    def test_sizes_from_lookback(self) -> None:
+        from ticker_news_signals.config import Config
+
+        assert pipeline._feed_period(Config(), 1) == "1h"
+        assert pipeline._feed_period(Config(), 24) == "24h"
+        assert pipeline._feed_period(Config(), 25) == "2d"
+        assert pipeline._feed_period(Config(), 72) == "3d"
+
+    def test_pinned_period_wins(self) -> None:
+        from ticker_news_signals.config import Config
+
+        assert pipeline._feed_period(Config(period="7d"), 72) == "7d"
+
+    def test_config_built_for_other_options_is_not_pinned(self) -> None:
+        from ticker_news_signals.config import Config
+
+        # Building a Config to pass sources/cache must not freeze the feed
+        # window at the provider default.
+        assert pipeline._feed_period(Config(cache_enabled=False), 72) == "3d"
+
+    def test_fetch_result_applies_sized_period(self, monkeypatch) -> None:
+        from tests.fakes import StaticProvider
+
+        seen: dict[str, str] = {}
+
+        class Recorder(StaticProvider):
+            name = "recorder"
+
+            def fetch_news(self, asset, *, max_results):
+                seen["period"] = self.ctx.config.period
+                return ()
+
+        monkeypatch.delenv("TNS_SOURCES", raising=False)
+        monkeypatch.delenv("TNS_PERIOD", raising=False)
+        monkeypatch.delenv("TICKER_NEWS_PERIOD", raising=False)
+        pipeline.fetch_result("ETH/USD", lookback_hours=72, now=NOW, providers=(Recorder,))
+        assert seen["period"] == "3d"
+
+    def test_fetch_result_keeps_pinned_period(self) -> None:
+        from tests.fakes import StaticProvider
+        from ticker_news_signals.config import Config
+
+        seen: dict[str, str] = {}
+
+        class Recorder(StaticProvider):
+            name = "recorder"
+
+            def fetch_news(self, asset, *, max_results):
+                seen["period"] = self.ctx.config.period
+                return ()
+
+        pipeline.fetch_result(
+            "ETH/USD",
+            lookback_hours=72,
+            now=NOW,
+            config=Config(cache_enabled=False, period="7d"),
+            providers=(Recorder,),
+        )
+        assert seen["period"] == "7d"
+
+
 class TestDedupe:
     def test_dedupes_by_url(self) -> None:
         from ticker_news_signals.models import NewsArticle

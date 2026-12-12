@@ -13,6 +13,14 @@ what a full wiring pass looks like.
 > five-field records this consumer left-joins; richer optional fields are
 > available via `--extended` / `--metrics` and are safe for
 > `merge_extra_features` to ignore until you want them.
+>
+> **v0.3 note — social is additive.** `--social` adds a separate
+> `social_signals` stream (and `social_posts`) sourced from keyless Bluesky and
+> Mastodon. It is **not** mixed into `signals`; the five-field canonical
+> records are unchanged. The envelope schema version is
+> `ticker-news-signals/3`; consumers that only read `signals` need no change.
+> Social vectors carry `channel="social"` in the extended record and join on
+> the same `(ticker, timestamp)` key.
 
 ## Output schema
 

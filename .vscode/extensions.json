@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "mkhl.direnv",
+    "ms-python.python",
+    "ms-python.debugpy",
+    "ms-toolsai.jupyter",
+    "charliermarsh.ruff",
+    "ms-pyright.pyright",
+    "jnoortheen.nix-ide"
+  ]
+}

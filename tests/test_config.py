@@ -22,6 +22,15 @@ class TestEnv:
             "TNS_CACHE_PATH",
             "TNS_CRYPTOPANIC_TOKEN",
             "TNS_RSS_FEEDS",
+            "TNS_SOCIAL",
+            "TNS_SOCIAL_SOURCES",
+            "TNS_SOCIAL_MAX_RESULTS",
+            "TNS_SOCIAL_CACHE_TTL",
+            "TNS_SOCIAL_NOVELTY_MINUTES",
+            "TNS_SOCIAL_MAX_PER_AUTHOR",
+            "TNS_SOCIAL_SENTIMENT",
+            "TNS_REDDIT_SUBS",
+            "TNS_X_BEARER_TOKEN",
         ]:
             monkeypatch.delenv(var, raising=False)
         config = Config.from_env()
@@ -35,6 +44,36 @@ class TestEnv:
         assert config.cache_enabled is True
         assert config.cryptopanic_token is None
         assert len(config.rss_feeds) >= 3
+        assert config.social_enabled is False
+        assert config.social_sources == ()
+        assert config.social_max_results == 100
+        assert config.social_cache_ttl == 120.0
+        assert config.social_novelty_minutes == 15
+        assert config.social_max_posts_per_author == 3
+        assert config.social_sentiment_backend == "ensemble"
+        assert config.reddit_subreddits == ("CryptoCurrency", "Bitcoin", "ethtrader")
+        assert config.x_bearer_token is None
+
+    def test_social_env(self, monkeypatch) -> None:
+        monkeypatch.setenv("TNS_SOCIAL", "1")
+        monkeypatch.setenv("TNS_SOCIAL_SOURCES", "reddit,stocktwits")
+        monkeypatch.setenv("TNS_SOCIAL_MAX_RESULTS", "25")
+        monkeypatch.setenv("TNS_SOCIAL_CACHE_TTL", "30")
+        monkeypatch.setenv("TNS_SOCIAL_NOVELTY_MINUTES", "5")
+        monkeypatch.setenv("TNS_SOCIAL_MAX_PER_AUTHOR", "7")
+        monkeypatch.setenv("TNS_SOCIAL_SENTIMENT", "vader")
+        monkeypatch.setenv("TNS_REDDIT_SUBS", "CryptoCurrency")
+        monkeypatch.setenv("TNS_X_BEARER_TOKEN", "token")
+        config = Config.from_env()
+        assert config.social_enabled is True
+        assert config.social_sources == ("reddit", "stocktwits")
+        assert config.social_max_results == 25
+        assert config.social_cache_ttl == 30.0
+        assert config.social_novelty_minutes == 5
+        assert config.social_max_posts_per_author == 7
+        assert config.social_sentiment_backend == "vader"
+        assert config.reddit_subreddits == ("CryptoCurrency",)
+        assert config.x_bearer_token == "token"
 
     def test_sources_and_sentiment(self, monkeypatch) -> None:
         monkeypatch.setenv("TNS_SOURCES", "gnews,rss")
