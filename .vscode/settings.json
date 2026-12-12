@@ -1,0 +1,37 @@
+{
+  "// interpreter": "direnv refreshes .direnv/python on every load; see .envrc.",
+  "python.defaultInterpreterPath": "${workspaceFolder}/.direnv/python",
+  "// jupyter": "Prefer the direnv interpreter for notebooks; remove this entry if you want the .venv kernel back.",
+  "jupyter.kernels.excludePythonEnvironments": ["${workspaceFolder}/.venv"],
+  "python.terminal.activateEnvironment": false,
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": ["tests"],
+  "jupyter.notebookFileRoot": "${workspaceFolder}",
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.fixAll.ruff": "explicit",
+      "source.organizeImports.ruff": "explicit"
+    }
+  },
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/*.egg-info": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true
+  },
+  "search.exclude": {
+    ".direnv": true,
+    ".venv": true,
+    "result": true,
+    "result-*": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true
+  },
+  "files.watcherExclude": {
+    "**/.direnv/**": true,
+    "**/.venv/**": true
+  }
+}

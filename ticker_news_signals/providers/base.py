@@ -22,6 +22,7 @@ from ..models import (
     NewsArticle,
     Provenance,
     RateLimitInfo,
+    SocialPost,
     SourceErrorRecord,
 )
 from ..resolve import ResolvedTicker
@@ -147,6 +148,15 @@ class NewsProvider:
 
     def fetch_trending(self, *, max_results: int) -> tuple[NewsArticle, ...]:
         """Broad, ticker-agnostic headlines for the domain."""
+        return ()
+
+    def fetch_social(self, asset: ResolvedTicker, *, max_results: int) -> tuple[SocialPost, ...]:
+        """Ticker-relevant social-media posts for ``asset``.
+
+        A separate capability from ``fetch_news``: posts carry engagement and
+        author metadata that the news aggregator does not consume, so the
+        orchestrator aggregates them into their own ``social_signals`` channel.
+        """
         return ()
 
     def fetch_history(

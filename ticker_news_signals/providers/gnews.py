@@ -17,6 +17,7 @@ from ..capabilities import Capability
 from ..client import NewsClient
 from ..models import NewsArticle
 from ..resolve import ResolvedTicker
+from ..utils import period_for_hours
 from .base import NewsProvider, ProviderContext
 
 #: The Google News section that carries crypto coverage (note the space — it is
@@ -36,7 +37,7 @@ class GNewsProvider(NewsProvider):
         self._client = client or NewsClient(
             language=config.language,
             country=config.country,
-            period=config.period,
+            period=config.period or period_for_hours(config.lookback_hours),
         )
 
     def fetch_news(self, asset: ResolvedTicker, *, max_results: int) -> tuple[NewsArticle, ...]:

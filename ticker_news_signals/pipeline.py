@@ -7,7 +7,8 @@ The pipeline is deliberately small at its edges and generous in the middle:
    trending) headlines, concurrently through a thread pool.
 3. Collapse cross-source duplicates, remembering which sources carried each
    story.
-4. Keep only articles inside the lookback window, bucket by UTC hour.
+4. Keep only articles inside the lookback window for aggregation, bucket by
+   UTC hour.
 5. Score each bucket's headlines and aggregate into a
    :class:`~ticker_news_signals.models.SignalVector`.
 6. Return the vectors alongside a :class:`DataQuality` block that records
@@ -20,11 +21,12 @@ from __future__ import annotations
 
 import contextlib
 import html
-import os
 from collections import defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from .cache import Cache, CacheLimits, MemoryCache, NullCache, SQLiteCache
 from .capabilities import Capability
@@ -41,12 +43,14 @@ from .models import (
     SignalResult,
     SignalVector,
     SkippedSource,
+    SocialPost,
     SourceErrorRecord,
 )
 from .providers import GNewsProvider, NewsProvider, ProviderContext, registry, select
 from .reconcile import DedupeResult, dedupe, sentiment_dispersion
 from .resolve import ResolvedTicker, resolve_ticker
 from .sentiment import score_batch_detail
+from .social import aggregate_social, dedupe_posts
 from .utils import (
     base_symbol,
     ensure_utc,
@@ -54,6 +58,7 @@ from .utils import (
     isoformat_utc,
     normalize_ticker,
     now_utc,
+    period_for_hours,
 )
 
 #: Default age within which a headline marks its hour as novel. Kept as a module
@@ -64,18 +69,15 @@ NOVELTY_WINDOW = timedelta(minutes=15)
 # --------------------------------------------------------------------------- helpers
 
 
-def _query_period(lookback_hours: int) -> str:
-    """Pick a GNews period string that covers *lookback_hours*."""
-    if lookback_hours <= 24:
-        return f"{lookback_hours}h"
-    return f"{(lookback_hours + 23) // 24}d"
-
-
 def _feed_period(config: Config, lookback_hours: int) -> str:
-    """Size the feed window to the lookback unless the user pinned it via env."""
-    if os.environ.get("TNS_PERIOD") or os.environ.get("TICKER_NEWS_PERIOD"):
-        return config.period
-    return _query_period(lookback_hours)
+    """The provider query period that covers *lookback_hours*.
+
+    A period pinned on the config (``TNS_PERIOD`` / ``TICKER_NEWS_PERIOD`` or
+    ``Config(period=...)``) always wins; otherwise the query window is sized
+    from the lookback so a multi-day aggregation is actually covered by the
+    feed query instead of silently stopping at the provider default.
+    """
+    return config.period or period_for_hours(lookback_hours)
 
 
 def build_cache(config: Config) -> Cache:
@@ -188,86 +190,78 @@ def _chosen_providers(
     *,
     providers: tuple[type[NewsProvider], ...] | None,
     client: NewsClient | None,
+    sources: tuple[str, ...] | None = None,
 ) -> tuple[type[NewsProvider], ...]:
     """Pick the provider set for a run.
 
     An explicit ``client`` pins the run to GNews (the documented single-source
     back-compat path). An explicit ``providers`` tuple is honoured as-is.
-    Otherwise the config's ``sources`` selection applies (empty => all).
+    Otherwise the ``sources`` selection applies (``None`` => the news
+    ``config.sources``, empty => all).
+
+    Social runs pass ``config.social_sources`` here so the news ``TNS_SOURCES``
+    filter never hides a social provider (and vice versa).
     """
+    wanted = config.sources if sources is None else sources
     if client is not None:
         chosen: tuple[type[NewsProvider], ...] = (GNewsProvider,)
     elif providers is not None:
         chosen = tuple(providers)
     else:
-        chosen = select(config.sources)
-    # ``config.sources`` still filters an explicitly-passed provider tuple, so a
+        chosen = select(wanted)
+    # The selection still filters an explicitly-passed provider tuple, so a
     # caller can keep a tall registry but only exercise a subset in a given run.
-    if config.sources:
-        filtered = tuple(cls for cls in chosen if cls.name in config.sources)
+    if wanted:
+        filtered = tuple(cls for cls in chosen if cls.name in wanted)
         chosen = filtered or chosen
     return chosen
 
 
-def fetch_result(
-    ticker: str,
-    lookback_hours: int = 1,
+@dataclass(slots=True)
+class _PreparedProviders:
+    """Everything one capability-scoped provider pass prepared."""
+
+    contexts: dict[str, ProviderContext]
+    instances: dict[str, NewsProvider]
+    skipped: list[SkippedSource]
+    setup_errors: list[SourceErrorRecord]
+    plan: list[tuple[str, Capability]]
+
+
+def _prepare_providers(
+    config: Config,
     *,
-    client: NewsClient | None = None,
-    now: datetime | None = None,
-    config: Config | None = None,
-    providers: tuple[type[NewsProvider], ...] | None = None,
-    max_results: int | None = None,
-) -> SignalResult:
-    """Run the full pipeline and return vectors plus a quality block.
+    providers: tuple[type[NewsProvider], ...] | None,
+    client: NewsClient | None,
+    caps: frozenset[Capability],
+    cache: Cache,
+    http: HttpClient,
+    sources: tuple[str, ...] | None = None,
+) -> _PreparedProviders:
+    """Instantiate the providers that can answer *caps*.
 
-    Parameters
-    ----------
-    ticker:
-        Any market spelling (``ETH/USD``, ``eth-usd``, ``ETH``).
-    lookback_hours:
-        Hours of history (from *now*) to aggregate.
-    client:
-        A :class:`NewsClient`, pinning the run to the GNews source (back-compat).
-    now:
-        Fixed "current" time for tests; defaults to UTC now.
-    config:
-        Base configuration; defaults to :meth:`Config.from_env`.
-    providers:
-        Explicit provider classes; overrides the config's source selection.
-    max_results:
-        Per-source result ceiling; overrides ``config.max_results``.
+    Availability, rate-limit and constructor failures are recorded and skipped
+    exactly as in the pre-refactor orchestrator; one broken source never sinks
+    the run. The returned plan contains only capabilities in *caps*, so a
+    news pass can never call ``fetch_social`` (and vice versa).
     """
-    config = (config or Config.from_env()).with_overrides(
-        lookback_hours=lookback_hours,
-        max_results=max_results,
-    )
-    asset = resolve_ticker(ticker)
-    current = ensure_utc(now_utc() if now is None else now)
-    cutoff = current - timedelta(hours=lookback_hours)
-    novelty = timedelta(minutes=config.novelty_minutes)
-
-    chosen = _chosen_providers(config, providers=providers, client=client)
-
-    cache = build_cache(config)
-    http = HttpClient(config=config)
-    contexts: dict[str, ProviderContext] = {}
-    instances: dict[str, NewsProvider] = {}
-    skipped: list[SkippedSource] = []
-    setup_errors: list[SourceErrorRecord] = []
-    plan: list[tuple[str, Capability]] = []
-
+    chosen = _chosen_providers(config, providers=providers, client=client, sources=sources)
+    prepared = _PreparedProviders(contexts={}, instances={}, skipped=[], setup_errors=[], plan=[])
     for cls in chosen:
+        if not (cls.supports & caps):
+            # A provider that cannot answer this channel is not even
+            # instantiated: a news run never touches a social adapter.
+            continue
         try:
             ok, reason = cls.available(config)
         except Exception as exc:  # a broken provider must not sink the run
-            setup_errors.append(_setup_error(cls.name, "available", exc))
-            skipped.append(
+            prepared.setup_errors.append(_setup_error(cls.name, "available", exc))
+            prepared.skipped.append(
                 SkippedSource(source=cls.name, reason=f"availability check failed: {exc}")
             )
             continue
         if not ok:
-            skipped.append(SkippedSource(source=cls.name, reason=reason or "unavailable"))
+            prepared.skipped.append(SkippedSource(source=cls.name, reason=reason or "unavailable"))
             continue
         try:
             rpm = cls.rate_limit_rpm(config)
@@ -281,37 +275,145 @@ def fetch_result(
         except Exception as exc:
             # An unusable rpm or a throwing ``__init__`` is recorded and the
             # provider is skipped; the remaining sources still run.
-            setup_errors.append(_setup_error(cls.name, "setup", exc))
-            skipped.append(SkippedSource(source=cls.name, reason=f"initialisation failed: {exc}"))
+            prepared.setup_errors.append(_setup_error(cls.name, "setup", exc))
+            prepared.skipped.append(
+                SkippedSource(source=cls.name, reason=f"initialisation failed: {exc}")
+            )
             continue
-        contexts[cls.name] = context
-        instances[cls.name] = instance
-        plan.extend((cls.name, cap) for cap in _ordered_caps(cls.supports))
+        prepared.contexts[cls.name] = context
+        prepared.instances[cls.name] = instance
+        prepared.plan.extend((cls.name, cap) for cap in _ordered_caps(cls.supports) if cap in caps)
+    return prepared
 
+
+def _run_plan(
+    prepared: _PreparedProviders,
+    asset: ResolvedTicker,
+    max_results: int,
+) -> list[Any]:
+    """Run every planned capability concurrently, preserving plan order.
+
+    A provider exception is recorded on its own context and never aborts the
+    other sources. The flat list preserves the pre-refactor ordering: provider
+    order, then capability order (``NEWS`` before ``TRENDING`` before
+    ``SOCIAL``), which keeps first-seen dedupe semantics stable.
+    """
+    out: list[Any] = []
+    if not prepared.plan:
+        return out
+    with ThreadPoolExecutor(max_workers=max(1, len(prepared.plan))) as pool:
+        futures = {
+            pool.submit(_run_capability, prepared.instances[name], cap, asset, max_results): (
+                name,
+                cap,
+            )
+            for name, cap in prepared.plan
+        }
+        for future, (name, cap) in futures.items():
+            try:
+                out.extend(future.result())
+            except Exception as exc:  # recorded, never fatal
+                prepared.contexts[name].note_error(name, cap, exc)
+    return out
+
+
+def _close_prepared(prepared: _PreparedProviders | None) -> None:
+    if prepared is None:
+        return
+    for provider in prepared.instances.values():
+        # Teardown must never mask an assembled result.
+        with contextlib.suppress(Exception):
+            provider.close()
+
+
+def fetch_result(
+    ticker: str,
+    lookback_hours: int = 1,
+    *,
+    client: NewsClient | None = None,
+    now: datetime | None = None,
+    config: Config | None = None,
+    providers: tuple[type[NewsProvider], ...] | None = None,
+    max_results: int | None = None,
+    include_social: bool | None = None,
+) -> SignalResult:
+    """Run the full pipeline and return vectors plus a quality block.
+
+    Parameters
+    ----------
+    ticker:
+        Any market spelling (``ETH/USD``, ``eth-usd``, ``ETH``).
+    lookback_hours:
+        Hours of history (from *now*) to aggregate.
+    client:
+        A :class:`NewsClient`, pinning the run to the GNews source (back-compat).
+        A pinned client also disables the social channel.
+    now:
+        Fixed "current" time for tests; defaults to UTC now.
+    config:
+        Base configuration; defaults to :meth:`Config.from_env`. The provider
+        query period is sized from *lookback_hours* unless ``config.period`` is
+        pinned (e.g. via ``TNS_PERIOD``).
+    providers:
+        Explicit provider classes; overrides the config's source selection.
+    max_results:
+        Per-source result ceiling; overrides ``config.max_results``.
+    include_social:
+        ``None`` follows :attr:`Config.social_enabled` (default off); ``True``
+        forces the social channel for this call; ``False`` disables it.
+        Social posts are collected into :attr:`SignalResult.social_posts`; the
+        weighted social vectors are produced by the social aggregation slice.
+    """
+    base_config = config or Config.from_env()
+    config = base_config.with_overrides(
+        lookback_hours=lookback_hours,
+        max_results=max_results,
+        period=_feed_period(base_config, lookback_hours),
+    )
+    asset = resolve_ticker(ticker)
+    current = ensure_utc(now_utc() if now is None else now)
+    cutoff = current - timedelta(hours=lookback_hours)
+    novelty = timedelta(minutes=config.novelty_minutes)
+
+    want_social = config.social_enabled if include_social is None else include_social
+    if client is not None:
+        want_social = False
+
+    cache = build_cache(config)
+    http = HttpClient(config=config)
+    news_prepared: _PreparedProviders | None = None
+    social_prepared: _PreparedProviders | None = None
     raw_articles: list[NewsArticle] = []
+    raw_posts: list[SocialPost] = []
     try:
-        if plan:
-            with ThreadPoolExecutor(max_workers=max(1, len(plan))) as pool:
-                futures = {
-                    pool.submit(_run_capability, instances[name], cap, asset, config.max_results): (
-                        name,
-                        cap,
-                    )
-                    for name, cap in plan
-                }
-                for future, (name, cap) in futures.items():
-                    try:
-                        raw_articles.extend(future.result())
-                    except Exception as exc:  # recorded, never fatal
-                        contexts[name].note_error(name, cap, exc)
+        news_prepared = _prepare_providers(
+            config,
+            providers=providers,
+            client=client,
+            caps=frozenset({Capability.NEWS, Capability.TRENDING}),
+            cache=cache,
+            http=http,
+        )
+        raw_articles = _run_plan(news_prepared, asset, config.max_results)
+        if want_social:
+            social_prepared = _prepare_providers(
+                config,
+                providers=providers,
+                client=client,
+                caps=frozenset({Capability.SOCIAL}),
+                cache=cache,
+                http=http,
+                sources=config.social_sources,
+            )
+            raw_posts = _run_plan(social_prepared, asset, config.social_max_results)
     finally:
-        for provider in instances.values():
-            # Teardown must never mask an assembled result.
-            with contextlib.suppress(Exception):
-                provider.close()
+        _close_prepared(news_prepared)
+        _close_prepared(social_prepared)
         http.close()
         if isinstance(cache, SQLiteCache):
             cache.close()
+
+    assert news_prepared is not None  # raised above otherwise
 
     result = dedupe(raw_articles)
     vectors = _aggregate(
@@ -324,13 +426,39 @@ def fetch_result(
     )
 
     quality = _build_quality(
-        contexts=contexts,
-        dedupe_result=result,
-        skipped=skipped,
-        setup_errors=setup_errors,
+        contexts=news_prepared.contexts,
+        items=result.articles,
+        sources_by_key=result.sources_by_key,
+        duplicates_removed=result.duplicates_removed,
+        skipped=news_prepared.skipped,
+        setup_errors=news_prepared.setup_errors,
         articles_fetched=len(raw_articles),
         current=current,
+        label="news",
     )
+
+    social_dedupe = dedupe_posts(raw_posts)
+    social_vectors: list[SignalVector] = []
+    if social_prepared is not None:
+        social_quality = _build_quality(
+            contexts=social_prepared.contexts,
+            items=social_dedupe.posts,
+            sources_by_key=social_dedupe.sources_by_key,
+            duplicates_removed=social_dedupe.duplicates_removed,
+            skipped=social_prepared.skipped,
+            setup_errors=social_prepared.setup_errors,
+            articles_fetched=len(raw_posts),
+            current=current,
+            label="social",
+        )
+        quality = _merge_quality(quality, social_quality)
+        social_vectors = aggregate_social(
+            social_dedupe.posts,
+            asset=asset,
+            current=current,
+            cutoff=cutoff,
+            config=config,
+        )
 
     log_event(
         "ticker_news_signals.pipeline",
@@ -341,6 +469,7 @@ def fetch_result(
         buckets=len(vectors),
         sources=len(quality.sources_used),
         errors=len(quality.errors),
+        social_posts=len(social_dedupe.posts),
     )
 
     return SignalResult(
@@ -352,6 +481,8 @@ def fetch_result(
         resolved_symbol=asset.base,
         resolved_name=asset.name,
         articles=tuple(result.articles),
+        social_vectors=social_vectors,
+        social_posts=tuple(social_dedupe.posts),
     )
 
 
@@ -366,6 +497,11 @@ def fetch_signals(
 ) -> list[SignalVector]:
     """Compute one :class:`SignalVector` per non-empty UTC hour in the window.
 
+    A trailing *lookback_hours* window touches up to ``lookback_hours + 1``
+    clock-hour buckets (e.g. 3h at 21:20 covers 18:20–21:20, i.e. the 18:00,
+    19:00, 20:00 and 21:00 buckets), each counting only the in-window
+    headlines.
+
     A thin wrapper over :func:`fetch_result` preserving the original signature
     and return type. Use :func:`fetch_result` when the quality block or the
     underlying articles are needed.
@@ -378,6 +514,73 @@ def fetch_signals(
         config=config,
         providers=providers,
     ).vectors
+
+
+def articles_in_window(
+    articles: Iterable[NewsArticle],
+    *,
+    hours: int = 1,
+    end: datetime | None = None,
+) -> tuple[NewsArticle, ...]:
+    """Headlines whose publish time falls inside the trailing *hours* window.
+
+    *end* is the right edge of the window (defaults to UTC now). An article
+    with an unparseable publish time is treated as published at *end* — the
+    same rule the aggregator uses — so an undated feed entry is never silently
+    dropped. Future-dated entries are clamped to *end*. The result is sorted
+    newest first.
+    """
+    if hours < 0:
+        raise ValueError(f"hours must be >= 0, got {hours}")
+    current = ensure_utc(end) if end is not None else now_utc()
+    cutoff = current - timedelta(hours=hours)
+
+    kept: list[tuple[datetime, NewsArticle]] = []
+    for item in articles:
+        published = item.published_dt or current
+        if published > current:
+            published = current
+        if published >= cutoff:
+            kept.append((published, item))
+    kept.sort(key=lambda pair: pair[0], reverse=True)
+    return tuple(item for _published, item in kept)
+
+
+def fetch_news(
+    ticker: str,
+    lookback_hours: int = 1,
+    *,
+    client: NewsClient | None = None,
+    now: datetime | None = None,
+    config: Config | None = None,
+    providers: tuple[type[NewsProvider], ...] | None = None,
+    max_results: int | None = None,
+) -> tuple[NewsArticle, ...]:
+    """The deduplicated, ticker-relevant headlines inside the trailing window.
+
+    Convenience over :func:`fetch_result` for callers that want the news
+    itself rather than the per-hour sentiment vectors. Articles are filtered
+    to the window and to the resolved ticker's terms (title/summary whole-word
+    match — the same rule the RSS provider applies, so trend-only headlines
+    about other assets are dropped), then sorted newest first. This differs
+    from :attr:`~ticker_news_signals.models.SignalResult.articles`, which holds
+    every headline the fetch returned. Use :func:`fetch_result` when the
+    vectors or the ``data_quality`` block matter too.
+    """
+    asset = resolve_ticker(ticker)
+    result = fetch_result(
+        ticker,
+        lookback_hours=lookback_hours,
+        client=client,
+        now=now,
+        config=config,
+        providers=providers,
+        max_results=max_results,
+    )
+    windowed = articles_in_window(result.articles, hours=lookback_hours, end=result.generated_at)
+    return tuple(
+        article for article in windowed if asset.matches(f"{article.title} {article.description}")
+    )
 
 
 # --------------------------------------------------------------------------- internals
@@ -403,17 +606,19 @@ def _setup_error(source: str, capability: str, exc: BaseException) -> SourceErro
 
 
 def _ordered_caps(supported: frozenset[Capability]) -> list[Capability]:
-    order = (Capability.NEWS, Capability.TRENDING)
+    order = (Capability.NEWS, Capability.TRENDING, Capability.SOCIAL)
     return [cap for cap in order if cap in supported]
 
 
 def _run_capability(
     provider: NewsProvider, capability: Capability, asset: ResolvedTicker, max_results: int
-) -> tuple[NewsArticle, ...]:
+) -> tuple[NewsArticle, ...] | tuple[SocialPost, ...]:
     if capability is Capability.NEWS:
         return provider.fetch_news(asset, max_results=max_results)
     if capability is Capability.TRENDING:
         return provider.fetch_trending(max_results=max_results)
+    if capability is Capability.SOCIAL:
+        return provider.fetch_social(asset, max_results=max_results)
     return ()
 
 
@@ -487,12 +692,20 @@ def _aggregate(
 def _build_quality(
     *,
     contexts: dict[str, ProviderContext],
-    dedupe_result: DedupeResult,
+    items: list[Any],
+    sources_by_key: dict[str, tuple[str, ...]],
+    duplicates_removed: int,
     skipped: list[SkippedSource],
     setup_errors: list[SourceErrorRecord],
     articles_fetched: int,
     current: datetime,
+    label: str = "news",
 ) -> DataQuality:
+    """Assemble one channel's quality block.
+
+    Channel-neutral: the caller passes the deduped items and the source map, so
+    the same accountability rules apply to headlines and social posts.
+    """
     provenance: dict[str, Provenance] = {}
     errors: list[SourceErrorRecord] = list(setup_errors)
     throttled: list[RateLimitInfo] = []
@@ -504,15 +717,15 @@ def _build_quality(
         missing.extend(context.missing)
 
     sources_used = tuple(
-        sorted({source for sources in dedupe_result.sources_by_key.values() for source in sources})
+        sorted({source for sources in sources_by_key.values() for source in sources})
     )
 
-    if not dedupe_result.articles:
+    if not items:
         missing.append(
             MissingField(
-                field="news",
+                field=label,
                 reason=(
-                    "no provider returned ticker-relevant headlines in the window "
+                    f"no provider returned ticker-relevant {label} in the window "
                     "(see data_quality.errors / skipped)"
                 ),
             )
@@ -525,15 +738,31 @@ def _build_quality(
         skipped=tuple(skipped),
         missing=_dedupe_missing(missing),
         sources_used=sources_used,
-        duplicates_removed=dedupe_result.duplicates_removed,
+        duplicates_removed=duplicates_removed,
         articles_fetched=articles_fetched,
+    )
+
+
+def _merge_quality(news: DataQuality, social: DataQuality) -> DataQuality:
+    """Merge the news and social quality blocks without losing accountability."""
+    return DataQuality(
+        provenance={**news.provenance, **social.provenance},
+        errors=_dedupe_errors([*news.errors, *social.errors]),
+        rate_limited=_dedupe_throttled([*news.rate_limited, *social.rate_limited]),
+        skipped=(*news.skipped, *social.skipped),
+        missing=_dedupe_missing([*news.missing, *social.missing]),
+        sources_used=tuple(sorted({*news.sources_used, *social.sources_used})),
+        duplicates_removed=news.duplicates_removed + social.duplicates_removed,
+        articles_fetched=news.articles_fetched + social.articles_fetched,
     )
 
 
 __all__ = [
     "NOVELTY_WINDOW",
+    "articles_in_window",
     "build_cache",
     "collect_articles",
+    "fetch_news",
     "fetch_result",
     "fetch_signals",
     "registry",

@@ -17,6 +17,9 @@ Two resources are available:
     The full :class:`~ticker_news_signals.models.SignalResult` — extended
     vectors plus the ``data_quality`` block (provenance, errors, throttles,
     skips, missing fields, coverage).
+``social``
+    The separate social channel: engagement-weighted vectors and the posts
+    behind them. Opt-in; the canonical ``signals`` resource is unchanged.
 
     from ticker_news_signals.export import extract_envelope, write_jsonl
 
@@ -37,7 +40,7 @@ from typing import Any
 
 from .utils import normalize_ticker
 
-SCHEMA_VERSION = "ticker-news-signals/2"
+SCHEMA_VERSION = "ticker-news-signals/3"
 
 # An extractor: (source, **opts) -> JSON-ready dict.
 Extractor = Callable[..., dict[str, Any]]
@@ -59,6 +62,7 @@ def _fetch(source: Any, ticker: str, lookback_hours: int, opts: dict[str, Any]) 
         providers=opts.get("providers"),
         max_results=opts.get("max_results"),
         now=opts.get("now"),
+        include_social=opts.get("include_social"),
     )
 
 
@@ -76,6 +80,21 @@ def _result(source: Any, ticker: str = "", lookback_hours: int = 1, **opts: Any)
     return result.to_dict()
 
 
+def _social(source: Any, ticker: str = "", lookback_hours: int = 1, **opts: Any) -> dict[str, Any]:
+    result = _fetch(
+        source,
+        ticker,
+        int(lookback_hours),
+        {**opts, "include_social": True},
+    )
+    return {
+        "ticker": normalize_ticker(ticker),
+        "lookback_hours": int(lookback_hours),
+        "social_signals": [v.to_record() for v in result.social_vectors],
+        "social_posts": [p.to_dict() for p in result.social_posts],
+    }
+
+
 # ---------------------------------------------------------------------- #
 # Registry
 # ---------------------------------------------------------------------- #
@@ -84,6 +103,7 @@ def _result(source: Any, ticker: str = "", lookback_hours: int = 1, **opts: Any)
 EXTRACTORS: dict[str, tuple[Extractor, str]] = {
     "signals": (_signals, "canonical per-ticker per-hour vectors (ticker=, lookback_hours=)"),
     "result": (_result, "full result: extended vectors + data_quality (ticker=, lookback_hours=)"),
+    "social": (_social, "social channel: weighted vectors + posts (ticker=, lookback_hours=)"),
 }
 
 

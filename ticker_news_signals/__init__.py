@@ -11,7 +11,7 @@ vectors written as NDJSON — ready to feed a trading strategy or a dashboard.
         print(vector.to_dict())
     print(result.data_quality.sources_used)
 
-Two entry points share one orchestrator:
+Three entry points share one orchestrator:
 
 * :func:`~ticker_news_signals.pipeline.fetch_signals` returns just the
   canonical vectors (the documented consumer contract).
@@ -19,6 +19,9 @@ Two entry points share one orchestrator:
   :class:`~ticker_news_signals.models.SignalResult` with the vectors, the
   contributing articles, and a ``data_quality`` block (provenance, errors,
   throttles, skips, missing fields, duplicate counts).
+* :func:`~ticker_news_signals.pipeline.fetch_news` returns only the
+  deduplicated, ticker-relevant headlines inside the rolling window, newest
+  first — the news itself, without the vectors.
 
 Nothing here requires an API key: GNews and the RSS provider are keyless, and
 sentiment scoring is local. An optional provider (CryptoPanic) lights up when
@@ -57,6 +60,7 @@ from .models import (
     SignalResult,
     SignalVector,
     SkippedSource,
+    SocialPost,
     SourceErrorRecord,
 )
 from .providers import NewsProvider, ProviderContext, register, registry
@@ -69,7 +73,7 @@ from .sentiment import (
 )
 from .store import QueryCache
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # Library-safe default: attach a NullHandler so that importing the package
 # never configures logging or emits output.  Call setup_logging() from the
@@ -108,6 +112,7 @@ __all__ = [
     "SignalResult",
     "SignalVector",
     "SkippedSource",
+    "SocialPost",
     "SourceError",
     "SourceErrorRecord",
     "TickerNewsError",

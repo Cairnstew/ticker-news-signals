@@ -8,7 +8,7 @@ deterministic.
 from __future__ import annotations
 
 from ticker_news_signals.capabilities import Capability
-from ticker_news_signals.models import NewsArticle
+from ticker_news_signals.models import NewsArticle, SocialPost
 from ticker_news_signals.providers.base import NewsProvider
 
 
@@ -99,3 +99,31 @@ class BadRpmProvider(NewsProvider):
 def provider_with(name: str, articles: tuple[NewsArticle, ...]) -> type[NewsProvider]:
     """A concrete :class:`StaticProvider` subclass carrying ``articles``."""
     return type(name, (StaticProvider,), {"name": name, "articles": articles})
+
+
+class SocialProvider(NewsProvider):
+    """A provider returning a fixed list of social posts (SOCIAL only)."""
+
+    name = "social"
+    supports = frozenset({Capability.SOCIAL})
+    posts: tuple[SocialPost, ...] = ()
+
+    def fetch_social(self, asset, *, max_results):
+        out = self.posts[:max_results]
+        self.ctx.record(f"{self.name}:social", source=self.name, article_count=len(out))
+        return out
+
+
+def social_provider_with(name: str, posts: tuple[SocialPost, ...]) -> type[NewsProvider]:
+    """A concrete :class:`SocialProvider` subclass carrying ``posts``."""
+    return type(name, (SocialProvider,), {"name": name, "posts": posts})
+
+
+class BrokenSocialProvider(NewsProvider):
+    """A social provider that always raises while fetching."""
+
+    name = "brokensocial"
+    supports = frozenset({Capability.SOCIAL})
+
+    def fetch_social(self, asset, *, max_results):
+        raise RuntimeError("social exploded")

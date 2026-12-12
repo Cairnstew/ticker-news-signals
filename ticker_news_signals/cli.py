@@ -91,6 +91,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="comma-separated source names to use (default: all available). See `sources`.",
     )
     p.add_argument(
+        "--social",
+        action="store_true",
+        help=(
+            "also fetch the social-media channel (Bluesky/Mastodon by default). "
+            "Adds social_signals + social_posts to the --json envelope; canonical "
+            "NDJSON stays news-only."
+        ),
+    )
+    p.add_argument(
+        "--social-sources",
+        default=None,
+        help="comma-separated social provider names (default: all available).",
+    )
+    p.add_argument(
         "--sentiment",
         default=None,
         help="sentiment backend: vader (default) or lexicon",
@@ -203,6 +217,12 @@ def _config_from_args(args: argparse.Namespace):
         overrides["cache_enabled"] = False
     if getattr(args, "sources", None):
         overrides["sources"] = tuple(s.strip() for s in args.sources.split(",") if s.strip())
+    if getattr(args, "social", False):
+        overrides["social_enabled"] = True
+    if getattr(args, "social_sources", None):
+        overrides["social_sources"] = tuple(
+            s.strip() for s in args.social_sources.split(",") if s.strip()
+        )
     if getattr(args, "sentiment", None):
         overrides["sentiment_backend"] = args.sentiment
     return config.with_overrides(**overrides)
@@ -240,7 +260,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
             payload = _envelope(results)
             path = write_json(payload, args.output)
         else:
-            records = _records(results, extended=args.extended)
+            records = _records(results, extended=args.extended, social=args.social)
             path = write_jsonl(args.output, records, append=args.append)
         print(f"signals -> {path}")
         return
@@ -258,7 +278,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
         for result in results:
             if not result.vectors:
                 print(f"no signals in window for {result.ticker}", file=sys.stderr)
-            for record in _records([result], extended=args.extended):
+            for record in _records([result], extended=args.extended, social=args.social):
                 _emit_json(record, pretty=False)
 
 
@@ -274,11 +294,21 @@ def _envelope(results: list) -> dict:
     }
 
 
-def _records(results: list, *, extended: bool) -> list[dict]:
+def _records(results: list, *, extended: bool, social: bool = False) -> list[dict]:
+    """Flatten results into NDJSON records.
+
+    Without ``social`` the canonical five-field news records are emitted unless
+    ``--extended`` asks for more. With ``--social`` both channels are emitted as
+    extended records so their ``channel`` field keeps them distinguishable;
+    a canonical mixed stream would be ambiguous.
+    """
     records: list[dict] = []
     for result in results:
         for vector in result.vectors:
-            records.append(vector.to_record() if extended else vector.to_dict())
+            records.append(vector.to_record() if (extended or social) else vector.to_dict())
+        if social:
+            for vector in result.social_vectors:
+                records.append(vector.to_record())
     return records
 
 

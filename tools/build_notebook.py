@@ -42,9 +42,9 @@ them across feeds, score sentiment locally, and aggregate into per-ticker,
 per-hour **signal vectors**.
 
 This notebook is fully live — every fetch hits real public feeds (GNews +
-Bing News + curated RSS). The pipeline is **partial-failure tolerant**: a
-source that is down or throttled is recorded on the result's `data_quality`
-block, never an exception. No API keys are required.
+Bing News + curated RSS, plus opt-in Google Trends). The pipeline is
+**partial-failure tolerant**: a source that is down or throttled is recorded on
+the result's `data_quality` block, never an exception. No API keys are required.
 
 ```python
 # install once, if you have not already
@@ -325,10 +325,52 @@ for cls in registry():
     print(f"  {cls.name:<14}{flag}")
 """
         ),
-        # ── 10. query store ────────────────────────────────────────────────
+        # ── 10. google trends ──────────────────────────────────────────────
         _md(
             """
-## 10 — The query store (`QueryCache`)
+## 10 — Google Trends: opt-in attention, not sentiment
+
+Google's **official** Trends API is an invitation-only alpha, so the keyless
+route is the public *Daily Search Trends* RSS feed. `GtrendsProvider` reads it,
+keeps only terms that match the ticker, and declares `NEWS` only — declaring
+`TRENDING` would pour unrelated regional trends (sport, entertainment) into
+every asset's hourly sentiment. The matched term scores neutral; read it as an
+attention/novelty flag that also dedupes against the same story's real news
+coverage.
+
+The provider is off by default because most daily trends are not crypto. This
+cell shows the skip reason, then a live ticker-filtered pull with it enabled.
+An empty result is the normal outcome.
+"""
+        ),
+        _code(
+            """
+from ticker_news_signals.providers import GtrendsProvider
+
+print("default: ", GtrendsProvider.available(Config()))
+print("enabled: ", GtrendsProvider.available(Config(gtrends_enabled=True)))
+print()
+
+trends = fetch_result(
+    "BTC",
+    lookback_hours=24,
+    config=Config(gtrends_enabled=True, sources=("gtrends",)),
+)
+prov = trends.data_quality.provenance.get("gtrends:US")
+if prov is None:
+    print("no provenance — the request failed or was throttled; see data_quality.errors")
+else:
+    print(f"gtrends:US provenance: articles={prov.article_count} cached={prov.cached}")
+print(f"matching trend articles: {len(trends.articles)}")
+for article in trends.articles:
+    print(f"  {article.title!r} — {article.description}")
+print("a clean, empty result means BTC is not in today's regional trends")
+"""
+        ),
+        # ── 11. query store ────────────────────────────────────────────────
+        _md(
+            """
+## 11 — The query store (`QueryCache`)
 
 `QueryCache` is the database-shaped output: a git-trackable SQLite file that
 saves whole pulls (`SignalResult`) and history results (`HistoryResult`) under
@@ -358,10 +400,10 @@ print("store entries:", SQLiteCache(str(qc_path)).stats()["entries"])
 SQLiteCache(str(qc_path)).close()
 """
         ),
-        # ── 11. historical reconstruction ─────────────────────────────────
+        # ── 12. historical reconstruction ─────────────────────────────────
         _md(
             """
-## 11 — Historical reconstruction (`history`)
+## 12 — Historical reconstruction (`history`)
 
 The `history` capability rebuilds *past* per-bucket signal vectors from the
 Wayback Machine's archived copies of the configured RSS feeds — no API key.
@@ -408,6 +450,8 @@ print(render_history_report(hist))
   ticker for your own pipeline.
 - `ticker-news-signals history --ticker ETH --from 2026-01-01 --to 2026-01-07`
   — archived vectors from the Wayback Machine.
+- `ticker-news-signals pull --ticker ETH --sources gtrends` — Google's daily
+  trending searches, filtered to the asset (needs `TNS_GTRENDS=1`).
 - `ticker-news-signals sources` — what will run.
 - `ticker-news-signals cache stats` — how big your disk cache is.
 
@@ -425,13 +469,20 @@ def build(path: str | Path) -> Path:
     notebook = nbf.v4.new_notebook()
     notebook.metadata = {
         "kernelspec": {
-            "display_name": "Python 3 (ticker-news-signals)",
+            "display_name": "ticker-news-signals",
             "language": "python",
-            "name": "python3",
+            # Spec name (not display name) is what editors select by; the
+            # installed spec's display name says which env it points at.
+            "name": "ticker-news-signals",
         },
         "language_info": {"name": "python", "version": "3.11"},
     }
     notebook.cells = cells()
+    # nbformat 4.5 mints a random id per cell, which would make every rebuild a
+    # spurious diff. Stable ids keep "re-run the build and the committed
+    # .ipynb regenerates identically" literally true.
+    for index, cell in enumerate(notebook.cells, start=1):
+        cell["id"] = f"cell-{index:02d}"
     with path.open("w", encoding="utf-8") as fh:
         nbf.write(notebook, fh)
     return path

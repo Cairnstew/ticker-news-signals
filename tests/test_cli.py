@@ -123,3 +123,57 @@ class TestVersion:
 
         assert cli.main(["--no-log-file", "version"]) == 0
         assert __version__ in capsys.readouterr().out
+
+
+class TestSocialFlags:
+    def test_social_flags_parse(self) -> None:
+        args = _build_parser().parse_args(
+            ["pull", "--ticker", "BTC", "--social", "--social-sources", "bluesky,mastodon"]
+        )
+        assert args.social is True
+        assert args.social_sources == "bluesky,mastodon"
+
+    def test_social_flags_feed_config(self) -> None:
+        args = _build_parser().parse_args(
+            ["pull", "--ticker", "BTC", "--social", "--social-sources", "bluesky"]
+        )
+        config = cli._config_from_args(args)
+        assert config.social_enabled is True
+        assert config.social_sources == ("bluesky",)
+
+    def test_records_carry_channel_when_social(self) -> None:
+        from ticker_news_signals.models import DataQuality, SignalResult, SignalVector
+
+        result = SignalResult(
+            ticker="BTC_USD",
+            vectors=[
+                SignalVector(
+                    ticker="BTC_USD",
+                    timestamp="2026-11-29T09:00:00Z",
+                    sentiment_score=0.1,
+                    article_count=1,
+                )
+            ],
+            data_quality=DataQuality(),
+            generated_at=datetime.now(UTC),
+            social_vectors=[
+                SignalVector(
+                    ticker="BTC_USD",
+                    timestamp="2026-11-29T09:00:00Z",
+                    sentiment_score=0.2,
+                    article_count=3,
+                    channel="social",
+                )
+            ],
+        )
+        records = cli._records([result], extended=False, social=True)
+        assert [r["channel"] for r in records] == ["news", "social"]
+        assert cli._records([result], extended=False, social=False) == [
+            {
+                "ticker": "BTC_USD",
+                "timestamp": "2026-11-29T09:00:00Z",
+                "sentiment_score": 0.1,
+                "article_count": 1,
+                "novelty_flag": False,
+            }
+        ]

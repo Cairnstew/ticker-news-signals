@@ -12,12 +12,15 @@ from datetime import UTC, datetime
 from tests.fakes import (
     BadRpmProvider,
     BrokenProvider,
+    BrokenSocialProvider,
     ExplodingInitProvider,
     UnavailableProvider,
     article,
     provider_with,
+    social_provider_with,
 )
 from ticker_news_signals.config import Config
+from ticker_news_signals.models import SocialPost
 from ticker_news_signals.pipeline import fetch_result, fetch_signals
 
 NOW = datetime(2026, 10, 9, 14, 30, tzinfo=UTC)
@@ -324,3 +327,126 @@ def test_selected_sources_from_config() -> None:
     )
     assert result.data_quality.sources_used == ("alpha",)
     assert len(result.data_quality.provenance) == 1
+
+
+# --------------------------------------------------------------------------- social channel
+
+
+_SOCIAL_POST = SocialPost(
+    platform="reddit",
+    author="u/satoshi",
+    text="Ethereum ETF approval is huge",
+    url="https://reddit.com/r/ethereum/x",
+    posted_at="Fri, 09 Oct 2026 14:20:00 GMT",
+    likes=240,
+    replies=61,
+)
+
+
+def test_social_channel_is_opt_in_and_leaves_news_vectors_unchanged() -> None:
+    alpha = provider_with("alpha", (_RALLY,))
+    social = social_provider_with("socialfake", (_SOCIAL_POST,))
+
+    plain = fetch_result(
+        "ETH/USD",
+        lookback_hours=3,
+        now=NOW,
+        config=_config(),
+        providers=(alpha, social),
+    )
+    assert plain.social_posts == ()
+    assert plain.social_vectors == []
+    assert "socialfake" not in plain.data_quality.sources_used
+    assert [v.to_record() for v in plain.vectors] == [
+        v.to_record()
+        for v in fetch_result(
+            "ETH/USD", lookback_hours=3, now=NOW, config=_config(), providers=(alpha,)
+        ).vectors
+    ]
+
+    with_social = fetch_result(
+        "ETH/USD",
+        lookback_hours=3,
+        now=NOW,
+        config=_config(),
+        providers=(alpha, social),
+        include_social=True,
+    )
+    assert with_social.social_posts == (_SOCIAL_POST,)
+    assert len(with_social.social_vectors) == 1
+    assert with_social.social_vectors[0].channel == "social"
+    assert with_social.social_vectors[0].sources == ("reddit",)
+    assert with_social.vectors == plain.vectors
+    assert "reddit" in with_social.data_quality.sources_used
+    assert with_social.data_quality.articles_fetched == 2
+
+
+def test_social_quality_records_missing_channel() -> None:
+    alpha = provider_with("alpha", (_RALLY,))
+    result = fetch_result(
+        "ETH/USD",
+        lookback_hours=1,
+        now=NOW,
+        config=_config(),
+        providers=(alpha, BrokenSocialProvider),
+        include_social=True,
+    )
+    assert result.social_posts == ()
+    assert any(e.source == "brokensocial" for e in result.data_quality.errors)
+    assert any(m.field == "social" for m in result.data_quality.missing)
+
+
+def test_social_sources_filter_is_separate_from_news_sources() -> None:
+    alpha = provider_with("alpha", (_RALLY,))
+    social = social_provider_with("socialfake", (_SOCIAL_POST,))
+    result = fetch_result(
+        "ETH/USD",
+        lookback_hours=1,
+        now=NOW,
+        config=_config(sources=("alpha",), social_sources=("socialfake",)),
+        providers=(alpha, social),
+        include_social=True,
+    )
+    assert result.data_quality.sources_used == ("alpha", "reddit")
+    assert result.social_posts == (_SOCIAL_POST,)
+
+
+def test_social_posts_dedupe_by_platform_url() -> None:
+    duplicate = SocialPost(
+        platform="reddit",
+        author="u/other",
+        text="same story, different tracking",
+        url="https://reddit.com/r/ethereum/x?utm_source=feed",
+        posted_at="Fri, 09 Oct 2026 14:21:00 GMT",
+    )
+    social = social_provider_with("socialfake", (_SOCIAL_POST, duplicate))
+    result = fetch_result(
+        "ETH/USD",
+        lookback_hours=1,
+        now=NOW,
+        config=_config(),
+        providers=(social,),
+        include_social=True,
+    )
+    assert len(result.social_posts) == 1
+    assert result.data_quality.duplicates_removed == 1
+
+
+def test_pinned_client_disables_social() -> None:
+    from ticker_news_signals.client import NewsClient
+
+    class Client(NewsClient):
+        def search(self, *args, **kwargs):
+            return []
+
+        def search_by_topic(self, *args, **kwargs):
+            return []
+
+    result = fetch_result(
+        "ETH/USD",
+        lookback_hours=1,
+        now=NOW,
+        config=_config(social_enabled=True),
+        client=Client(),
+    )
+    assert result.social_posts == ()

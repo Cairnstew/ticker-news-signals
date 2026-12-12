@@ -22,6 +22,12 @@ Two capabilities are defined today:
     archive (e.g. Wayback Machine feed snapshots). History providers answer
     the same question the live pipeline answers, one axis over — seeing them
     in ``sources`` is informative but the live pipeline never calls them.
+
+``SOCIAL``
+    Ticker-relevant social-media posts (Reddit, StockTwits, Bluesky, …).
+    Social is a separate signal channel, not another headline feed: the
+    orchestrator aggregates it with engagement weighting and serialises it as
+    ``social_signals`` rather than mixing it into the news vectors.
 """
 
 from __future__ import annotations
@@ -41,9 +47,16 @@ class Capability(StrEnum):
     HISTORY = "history"
     """Ticker-relevant headlines reconstructed as of a past time."""
 
+    SOCIAL = "social"
+    """Ticker-relevant social-media posts (a separate signal channel)."""
+
 
 #: Capabilities whose absence annotates a result but never invalidates it.
-OPTIONAL_CAPABILITIES: frozenset[Capability] = frozenset({Capability.TRENDING, Capability.HISTORY})
+#: Social is optional by design: a missing platform annotates the result, it
+#: does not make the news channel incomplete.
+OPTIONAL_CAPABILITIES: frozenset[Capability] = frozenset(
+    {Capability.TRENDING, Capability.HISTORY, Capability.SOCIAL}
+)
 
 
 __all__ = ["OPTIONAL_CAPABILITIES", "Capability"]

@@ -7,11 +7,20 @@ user-visible ``ETH/USD`` becomes the signal-vector key ``ETH_USD``.
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 # A single UTC hour in seconds (used by the lookback helpers).
 HOUR_SECONDS = 3600
+
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_html(text: str) -> str:
+    """Collapse HTML/markup to plain text (Mastodon statuses, feed summaries)."""
+    return " ".join(html.unescape(_TAG_RE.sub(" ", text)).split())
 
 
 def now_utc() -> datetime:
@@ -80,3 +89,15 @@ def base_symbol(ticker: str) -> str:
     through unchanged.
     """
     return ticker.strip().upper().split("/", 1)[0].split("-", 1)[0]
+
+
+def period_for_hours(hours: int) -> str:
+    """A Google News ``when:`` span that covers *hours* (at least one hour).
+
+    Whole hours up to a day (``3h``, ``24h``), then whole days rounded up
+    (``25h`` -> ``2d``, ``72h`` -> ``3d``).
+    """
+    hours = max(1, hours)
+    if hours <= 24:
+        return f"{hours}h"
+    return f"{(hours + 23) // 24}d"

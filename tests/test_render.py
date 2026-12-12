@@ -139,3 +139,52 @@ class TestSentimentRegistry:
         register_backend("constant", lambda text: 0.5)
         assert score_headline("anything", backend="constant") == 0.5
         assert "constant" in available_backends()
+
+
+def _social_result() -> SignalResult:
+    base = _result()
+    base.social_vectors = [
+        SignalVector(
+            ticker="ETH_USD",
+            timestamp="2026-10-09T14:00:00Z",
+            sentiment_score=-0.09,
+            article_count=40,
+            novelty_flag=True,
+            channel="social",
+            source_count=2,
+            sentiment_std=0.3,
+            scorer_std=0.1,
+            sources=("bluesky", "mastodon:mastodon.social"),
+            unique_authors=25,
+            engagement=900,
+            engagement_weighted_score=-0.15,
+            top_posts=("Ethereum looks strong",),
+        )
+    ]
+    return base
+
+
+class TestSocialRender:
+    def test_flat_metrics_include_social_channel(self) -> None:
+        metrics = flat_metrics(_social_result())
+        assert metrics["social_hours"] == 1
+        assert metrics["social_posts"] == 40
+        assert metrics["mean_social_sentiment"] == -0.09
+        assert metrics["mean_social_weighted"] == -0.15
+        assert metrics["social_platforms"] == "bluesky,mastodon:mastodon.social"
+        # news hour is +0.42, social is -0.09
+        assert metrics["news_social_divergence"] == -0.51
+
+    def test_report_includes_social_section(self) -> None:
+        report = render_report(_social_result())
+        assert "social signals" in report
+        assert "40" in report
+
+    def test_markdown_includes_social_section(self) -> None:
+        markdown = render_markdown(_social_result())
+        assert "## Social signals" in markdown
+        assert "| hour (UTC) | sentiment | weighted |" in markdown
+
+    def test_no_social_section_when_channel_absent(self) -> None:
+        report = render_report(_result())
+        assert "social signals" not in report
