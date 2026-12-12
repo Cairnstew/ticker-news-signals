@@ -3,17 +3,20 @@ name: opencode PR review + fix
 # Review every same-repo, non-draft PR, fix blocker/major findings, run the
 # repo's checks, and merge cleanly when the review approves.
 #
-# Auth: OIDC with the dedicated PR credential
-# (client id sk_5a81dfb1-c58e-4202-b379-172ce55e3035). The `production`
-# environment is restricted to main, so this PR job omits `environment:` and
-# uses the PR-scoped credential instead; OPENCODE_API_KEY remains the fallback
-# if the exchange is unavailable. If the PR credential is itself scoped to a
-# GitHub environment, declare that environment on this job.
+# Auth:
+#   * `pull_request` events use the dedicated PR credential
+#     (client id sk_5a81dfb1-c58e-4202-b379-172ce55e3035) without an environment.
+#   * The bot `workflow_dispatch` path (used by opencode-feature.yml) runs on
+#     main inside the `production` environment and uses the production
+#     credential (client id sk_daecb92f-7572-4d45-8fba-280d9b548e21).
+#   OPENCODE_API_KEY remains the fallback if the exchange is unavailable.
 #
 # Safety:
-#   * Same-repository, non-draft PRs by trusted authors only; fork PRs are
-#     skipped (no secrets/writable token).
-#   * `.github/` and `.opencode-ci.json` are restored before any commit.
+#   * Same-repository, non-draft PRs by trusted authors on the event path;
+#     fork PRs and `opencode/*` bot PRs are skipped there (bot PRs are
+#     reviewed through the dispatch path so they cannot race a deleted branch).
+#   * `.github/`, `.opencode-ci.json`, `prompts/`, and `opencode.json` are
+#     restored before any commit.
 #   * ruff, pyright, the notebook build, and the offline pytest suite run
 #     before fixes are committed or the PR is merged.
 #   * Set OPENCODE_PR_AUTOMERGE=false to stop at the review comment.
@@ -22,51 +25,94 @@ name: opencode PR review + fix
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to review (used by bot workflows)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: opencode-pr-review-${{ github.event.pull_request.number }}
+  group: opencode-pr-review-${{ github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
 jobs:
   review-fix:
     if: >-
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login != 'github-actions[bot]' &&
-      !startsWith(github.event.pull_request.head.ref, 'opencode/') &&
-      github.actor != 'github-actions[bot]' &&
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.draft == false &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'github-actions[bot]' &&
+       !startsWith(github.event.pull_request.head.ref, 'opencode/') &&
+       github.actor != 'github-actions[bot]' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'production' || '' }}
     permissions:
       actions: write
       contents: write
       pull-requests: write
       id-token: write
     env:
-      PR: ${{ github.event.pull_request.number }}
-      BASE: ${{ github.event.pull_request.base.ref }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
       AUTOMERGE: ${{ vars.OPENCODE_PR_AUTOMERGE }}
     steps:
+      - name: Resolve PR
+        id: ctx
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            pr="$INPUT_PR"
+          else
+            pr="${{ github.event.pull_request.number }}"
+          fi
+          case "$pr" in
+            ''|*[!0-9]*) echo "invalid PR number: $pr" >&2; exit 1 ;;
+          esac
+
+          json="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json number,title,state,isDraft,headRefName,baseRefName,headRepository)"
+          state="$(printf '%s' "$json" | jq -r '.state')"
+          draft="$(printf '%s' "$json" | jq -r '.isDraft')"
+          head="$(printf '%s' "$json" | jq -r '.headRefName')"
+          base="$(printf '%s' "$json" | jq -r '.baseRefName')"
+          title="$(printf '%s' "$json" | jq -r '.title' | tr '\n' ' ')"
+          same="$(printf '%s' "$json" | jq -r '.headRepository.nameWithOwner // ""')"
+
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$pr is $state; nothing to review" >&2
+            exit 1
+          fi
+          if [ "$draft" = "true" ]; then
+            echo "PR #$pr is a draft" >&2
+            exit 1
+          fi
+          if [ "$same" != "$GITHUB_REPOSITORY" ]; then
+            echo "PR #$pr is not same-repo ($same)" >&2
+            exit 1
+          fi
+
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head_ref=$head" >> "$GITHUB_OUTPUT"
+          {
+            echo "PR=$pr"
+            echo "BASE=$base"
+            echo "HEAD_REF=$head"
+            echo "TITLE=$title"
+          } >> "$GITHUB_ENV"
+
       - name: Check out the PR branch
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ steps.ctx.outputs.head_ref }}
           persist-credentials: false
           fetch-depth: 0
-
-      - name: Read PR title
-        id: pr
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          title="$(gh pr view "$PR" --json title --jq '.title' | tr '\n' ' ')"
-          printf 'title=%s\n' "$title" >> "$GITHUB_OUTPUT"
 
       - name: Restore usage ledger
         uses: actions/cache/restore@v6
@@ -83,7 +129,7 @@ jobs:
         with:
           command: gate
           oidc: true
-          oidc-client-id: sk_5a81dfb1-c58e-4202-b379-172ce55e3035
+          oidc-client-id: ${{ github.event_name == 'workflow_dispatch' && 'sk_daecb92f-7572-4d45-8fba-280d9b548e21' || 'sk_5a81dfb1-c58e-4202-b379-172ce55e3035' }}
           opencode-api-key: ${{ secrets.OPENCODE_API_KEY }}
           exit-on: never
 
@@ -106,6 +152,15 @@ jobs:
           git diff --no-color "origin/${BASE}...HEAD" > "$RUNNER_TEMP/pr.diff"
           wc -l "$RUNNER_TEMP/pr.diff"
 
+      - name: Restore trusted opencode config
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          # Never let PR-controlled code relax the agent's tool permissions.
+          if git cat-file -e "origin/${BASE}:opencode.json" 2>/dev/null; then
+            git show "origin/${BASE}:opencode.json" > opencode.json
+          fi
+
       - name: Review and fix
         id: review
         if: steps.gate.outputs.should_run == 'true'
@@ -115,12 +170,12 @@ jobs:
           prompt-template: pr-review-fix
           vars: |
             mode=fix
-            request=${{ steps.pr.outputs.title }}
+            request=${{ env.TITLE }}
           diff: ${{ runner.temp }}/pr.diff
           artifacts-dir: ${{ runner.temp }}/opencode-ci-run
           timeout: 30m
           oidc: true
-          oidc-client-id: sk_5a81dfb1-c58e-4202-b379-172ce55e3035
+          oidc-client-id: ${{ github.event_name == 'workflow_dispatch' && 'sk_daecb92f-7572-4d45-8fba-280d9b548e21' || 'sk_5a81dfb1-c58e-4202-b379-172ce55e3035' }}
           opencode-api-key: ${{ secrets.OPENCODE_API_KEY }}
           upload-artifacts: false
 
@@ -145,14 +200,20 @@ jobs:
         if: steps.review.outputs.exit_code == '0'
         run: |
           set -euo pipefail
-          protected=(.github .opencode-ci.json)
+          protected=(.github .opencode-ci.json prompts opencode.json)
           changed=$(git status --porcelain -- "${protected[@]}" || true)
           if [ -n "$changed" ]; then
             echo "::warning title=Protected files reverted::The review changed protected paths; restoring them from HEAD:"
             printf '%s\n' "$changed"
           fi
-          git restore --source=HEAD --staged --worktree -- "${protected[@]}"
-          git clean -fdq -- .github
+          for p in "${protected[@]}"; do
+            if git cat-file -e "HEAD:$p" 2>/dev/null; then
+              git restore --source=HEAD --staged --worktree -- "$p"
+            else
+              rm -rf -- "$p"
+            fi
+          done
+          git clean -fdq -- .github prompts
 
           if [ -n "$(git status --porcelain)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
